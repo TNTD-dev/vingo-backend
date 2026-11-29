@@ -12,6 +12,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -20,6 +21,8 @@ import org.springframework.security.web.servlet.util.matcher.PathPatternRequestM
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import vingo.auth.AuthService;
+import vingo.shared.security.AgentRequest;
+import vingo.shared.security.AgentTokens;
 import vingo.shared.security.AuthenticatedUser;
 import vingo.shared.security.ProblemAuthenticationHandlers;
 
@@ -31,14 +34,23 @@ final class SessionAuthenticationFilter extends OncePerRequestFilter {
     private final AuthService auth;
     private final AuthCookies cookies;
     private final ProblemAuthenticationHandlers problems;
+    private static final List<PathPatternRequestMatcher> AGENT_BLOCKED = List.of(
+            PathPatternRequestMatcher.withDefaults().matcher("/api/v1/auth/**"),
+            PathPatternRequestMatcher.withDefaults().matcher("/api/v1/chat/**"),
+            PathPatternRequestMatcher.withDefaults().matcher("/api/v1/me/sessions/**"),
+            PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.PATCH, "/api/v1/me"),
+            PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.DELETE, "/api/v1/me"),
+            PathPatternRequestMatcher.withDefaults().matcher("/api/v1/conversations/**"));
     private final String frontendOrigin;
+    private final AgentTokens agentTokens;
 
     SessionAuthenticationFilter(AuthService auth, AuthCookies cookies, ProblemAuthenticationHandlers problems,
-                                String frontendOrigin) {
+                                String frontendOrigin, AgentTokens agentTokens) {
         this.auth = auth;
         this.cookies = cookies;
         this.problems = problems;
         this.frontendOrigin = frontendOrigin;
+        this.agentTokens = agentTokens;
     }
 
     @Override
@@ -63,7 +75,10 @@ final class SessionAuthenticationFilter extends OncePerRequestFilter {
             token = cookies.read(request, AuthCookies.SESSION).orElse("");
         }
         boolean missingOrigin = write && !bearer && origin == null;
-        Optional<AuthenticatedUser> user = TOKEN.matcher(token).matches()
+        boolean viaAgent = bearer && token.indexOf('.') >= 0;
+        Optional<AuthenticatedUser> user = viaAgent
+                ? agentTokens.verify(token).flatMap(auth::authenticateAgent)
+                : TOKEN.matcher(token).matches()
                 ? auth.authenticate(token, request.getHeader(HttpHeaders.USER_AGENT), request.getRemoteAddr(), !missingOrigin)
                 : Optional.empty();
         if (bearer && user.isEmpty()) {
@@ -75,7 +90,11 @@ final class SessionAuthenticationFilter extends OncePerRequestFilter {
                 problems.handle(request, response, null);
                 return;
             }
-            request.setAttribute(vingo.shared.security.AgentRequest.SESSION_TOKEN, token);
+            if (viaAgent && AGENT_BLOCKED.stream().anyMatch(matcher -> matcher.matches(request))) {
+                problems.handle(request, response, null);
+                return;
+            }
+            if (viaAgent) AgentRequest.markViaAgent(request);
             var principal = user.get();
             var context = SecurityContextHolder.createEmptyContext();
             context.setAuthentication(UsernamePasswordAuthenticationToken.authenticated(principal, null,

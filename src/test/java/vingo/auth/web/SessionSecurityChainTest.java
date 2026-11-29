@@ -32,6 +32,7 @@ import vingo.auth.AuthService;
 import vingo.auth.AuthUser;
 import vingo.auth.internal.AuthProperties;
 import vingo.auth.internal.TokenSecrets;
+import vingo.shared.security.AgentTokens;
 import vingo.shared.security.AuthenticatedUser;
 import vingo.shared.security.CurrentUser;
 import vingo.shared.security.ProblemAuthenticationHandlers;
@@ -45,7 +46,7 @@ class SessionSecurityChainTest {
     @EnableWebSecurity
     @org.springframework.boot.test.context.TestConfiguration(proxyBeanMethods = false)
     @Import({SecurityConfig.class, AuthWebConfig.class, AuthCookies.class, ProblemAuthenticationHandlers.class,
-            CurrentUser.class, ApiPathConfig.class, MeController.class})
+            CurrentUser.class, ApiPathConfig.class, MeController.class, AgentTokens.class})
     static class Config {
         @Bean Clock clock() { return Clock.fixed(Instant.parse("2026-11-25T00:00:00Z"), ZoneOffset.UTC); }
         @Bean AuthService auth() { return mock(AuthService.class); }
