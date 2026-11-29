@@ -167,6 +167,18 @@ public class AuthRepository {
                         rs.getObject("expires_at", OffsetDateTime.class))).optional();
     }
 
+    public Optional<AuthenticatedUser> authenticateAgent(UUID userId, UUID sessionId, Role role, OffsetDateTime now) {
+        return jdbc.sql("""
+                SELECT s.expires_at
+                FROM login_session s JOIN user_account u ON u.id = s.user_id
+                WHERE s.id = :sid AND s.user_id = :user AND s.expires_at > :now
+                  AND u.role = CAST(:role AS user_role)
+                  AND u.deleted_at IS NULL AND u.email_verified_at IS NOT NULL AND NOT u.admin_locked
+                """).param("sid", sessionId).param("user", userId).param("now", now).param("role", role.name())
+                .query((rs, row) -> new AuthenticatedUser(userId, role, sessionId,
+                        rs.getObject("expires_at", OffsetDateTime.class))).optional();
+    }
+
     public List<SessionInfo> sessions(UUID user, UUID current, OffsetDateTime now) {
         return jdbc.sql("""
                 SELECT id, created_at, last_seen_at, expires_at, user_agent, host(last_ip) AS ip FROM login_session

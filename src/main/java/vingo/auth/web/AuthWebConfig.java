@@ -16,6 +16,7 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import vingo.auth.AuthService;
 import vingo.auth.internal.AuthProperties;
+import vingo.shared.security.AgentTokens;
 import vingo.shared.security.ProblemAuthenticationHandlers;
 
 @Configuration(proxyBeanMethods = false)
@@ -41,8 +42,9 @@ class AuthWebConfig implements WebMvcConfigurer {
     // Spring Security applies this customizer once to each servlet filter chain (including Google OIDC).
     @Bean
     @Profile("!worker")
-    Customizer<HttpSecurity> sessionSecurity(AuthService auth, AuthCookies cookies, ProblemAuthenticationHandlers problems) {
-        return http -> http.addFilterBefore(new SessionAuthenticationFilter(auth, cookies, problems, frontendOrigin),
+    Customizer<HttpSecurity> sessionSecurity(AuthService auth, AuthCookies cookies, ProblemAuthenticationHandlers problems,
+                                             AgentTokens agentTokens) {
+        return http -> http.addFilterBefore(new SessionAuthenticationFilter(auth, cookies, problems, frontendOrigin, agentTokens),
                 CorsFilter.class);
     }
 

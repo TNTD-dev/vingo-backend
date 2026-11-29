@@ -22,7 +22,6 @@ import vingo.api.model.ChatRejectRequest;
 import vingo.chat.ChatService;
 import vingo.shared.error.DomainException;
 import vingo.shared.error.ErrorCode;
-import vingo.shared.security.AgentRequest;
 import vingo.shared.security.CurrentUser;
 
 @RestController
@@ -50,6 +49,10 @@ public class ChatController implements ChatApi {
     }
     @Override
     public ResponseEntity<StreamingResponseBody> sendChatMessage(UUID id, ChatMessageRequest body) {
+        // Model sinh từ OpenAPI mặc định danh sách rỗng dù request không gửi trường này.
+        if (body.getUploadIds() != null && body.getUploadIds().isEmpty()) {
+            body.setUploadIds(null);
+        }
         return stream("conversations/" + id + "/messages", body);
     }
     @Override
@@ -80,18 +83,13 @@ public class ChatController implements ChatApi {
             return json("POST", "uploads", bytes.toByteArray(), "multipart/form-data; boundary=" + boundary);
         } catch (IOException ex) { throw new DomainException(ErrorCode.SERVICE_UNAVAILABLE, "Không đọc được tệp"); }
     }
-    private String token() {
-        Object token = request.getAttribute(AgentRequest.SESSION_TOKEN);
-        if (!(token instanceof String value)) throw new DomainException(ErrorCode.UNAUTHORIZED, "Cần phiên hợp lệ");
-        return value;
-    }
     private ResponseEntity<Map<String, Object>> json(String method, String path, byte[] body, String type) {
-        var response = service.request(method, path, body, type, false, currentUser.require(), token());
+        var response = service.request(method, path, body, type, false, currentUser.require());
         return ResponseEntity.status(response.statusCode()).cacheControl(org.springframework.http.CacheControl.noStore())
                 .body(service.read(response));
     }
     private ResponseEntity<StreamingResponseBody> stream(String path, Object body) {
-        var response = service.request("POST", path, service.encode(body), "application/json", true, currentUser.require(), token());
+        var response = service.request("POST", path, service.encode(body), "application/json", true, currentUser.require());
         // Timeout riêng cho chat: một turn có thể kéo dài 120 giây.
         WebAsyncUtils.getAsyncManager(request)
                 .registerCallableInterceptor(ChatController.class, new CallableProcessingInterceptor() {

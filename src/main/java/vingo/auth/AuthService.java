@@ -418,6 +418,10 @@ public class AuthService {
         return new LoginOutcome.Success(loginSessions.open(user, now, client));
     }
 
+    public Optional<AuthenticatedUser> authenticateAgent(vingo.shared.security.AgentTokens.Claims claims) {
+        return accounts.authenticateAgent(claims.userId(), claims.sessionId(), claims.role(), OffsetDateTime.now(clock));
+    }
+
     public Optional<AuthenticatedUser> authenticate(String token, String agent, String ip, boolean recordActivity) {
         OffsetDateTime now = OffsetDateTime.now(clock);
         return accounts.authenticate(TokenSecrets.hash(token), now, agent, ip, recordActivity);

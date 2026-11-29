@@ -14,13 +14,19 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import vingo.shared.security.AgentTokens;
+import vingo.shared.security.AuthenticatedUser;
+import vingo.auth.internal.TokenSecrets;
 import vingo.shared.security.Role;
 import vingo.support.IntegrationTest;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ChatProxyTest extends IntegrationTest {
+    private static final String SECRET = "test-agent-secret-with-at-least-32-bytes";
+    private static final tools.jackson.databind.json.JsonMapper JSON = tools.jackson.databind.json.JsonMapper.builder().build();
     static final AtomicReference<String> mode = new AtomicReference<>("json");
     static final AtomicReference<com.sun.net.httpserver.Headers> headers = new AtomicReference<>();
+    static final AtomicReference<String> requestBody = new AtomicReference<>();
     static final AtomicReference<String> path = new AtomicReference<>();
     static final String SSE = "event: text.delta\r\nid: 1\r\ndata: {\"text\":\"Xin chào\",\"seq\":1}\r\n\r\n";
     static final HttpServer agent;
@@ -30,7 +36,7 @@ class ChatProxyTest extends IntegrationTest {
             agent.createContext("/", exchange -> {
                 headers.set(exchange.getRequestHeaders());
                 path.set(exchange.getRequestURI().getPath());
-                exchange.getRequestBody().readAllBytes();
+                requestBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 String state = mode.get();
                 if (state.equals("disconnect")) { exchange.close(); return; }
                 int status = state.startsWith("error:") ? Integer.parseInt(state.split(":")[1]) : state.equals("conflict") ? 409 : 200;
@@ -49,24 +55,26 @@ class ChatProxyTest extends IntegrationTest {
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
         registry.add("vingo.agent.url", () -> "http://127.0.0.1:" + agent.getAddress().getPort());
-        registry.add("vingo.agent.service-key", () -> "test-service");
-        registry.add("vingo.agent.key", () -> "test-agent");
+        registry.add("vingo.agent.token-secret", () -> SECRET);
     }
     @LocalServerPort int port;
     @AfterAll static void stop() { agent.stop(0); }
     @Test void conversations_returns401_whenNotAuthenticated() {
         client.post().uri("/api/v1/chat/conversations").exchange().expectStatus().isUnauthorized();
     }
-    @Test void proxy_rebuildsIdentityHeaders_fromSession() {
+    @Test void chat_sendsOnlyAgentToken_withUserRoleAndSession() {
         mode.set("json");
         String token = tokenFor(Role.BUYER);
         client.post().uri("/api/v1/chat/conversations").header("Authorization", "Bearer " + token)
-                .header("X-Vingo-User-Id", UUID.randomUUID().toString()).header("X-Vingo-Role", "ADMIN")
-                .header("X-Vingo-Injected", "untrusted").exchange().expectStatus().isOk();
-        assertThat(headers.get().getFirst("X-Vingo-Role")).isEqualTo("BUYER");
-        assertThat(headers.get().getFirst("X-Vingo-Injected")).isNull();
-        assertThat(headers.get().getFirst("Authorization")).isEqualTo("Bearer " + token);
-        assertThat(headers.get().getFirst("X-Agent-Service-Key")).isEqualTo("test-service");
+                .header("X-Untrusted-Identity", "ADMIN").exchange().expectStatus().isOk();
+        assertThat(headers.get().keySet()).allMatch(name ->
+                java.util.Set.of("authorization", "accept", "host", "user-agent", "content-length",
+                        "connection", "upgrade", "http2-settings").contains(name.toLowerCase(java.util.Locale.ROOT)));
+        String outbound = headers.get().getFirst("Authorization");
+        assertThat(outbound).startsWith("Bearer ").isNotEqualTo("Bearer " + token);
+        var principal = session(token, Role.BUYER);
+        assertThat(tokens().verify(outbound.substring(7))).contains(
+                new AgentTokens.Claims(principal.userId(), principal.role(), principal.sessionId()));
         assertThat(path.get()).isEqualTo("/internal/v1/conversations");
     }
     @Test void messages_preservesSseBytes() throws Exception {
@@ -78,30 +86,111 @@ class ChatProxyTest extends IntegrationTest {
         var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).isEqualTo(SSE);
+        assertThat(JSON.readTree(requestBody.get()).has("upload_ids")).isFalse();
     }
     @Test void proxy_returns409_withAgentCode() {
         mode.set("conflict");
         client.post().uri("/api/v1/chat/conversations").header("Authorization", "Bearer " + tokenFor(Role.BUYER))
                 .exchange().expectStatus().isEqualTo(409).expectBody().jsonPath("$.code").isEqualTo("TURN_IN_PROGRESS");
     }
-    @Test void agentKey_rejectsInvalidKey_andStillRequiresSession() {
-        client.get().uri("/api/v1/events").header("X-Vingo-Agent-Key", "wrong")
-                .exchange().expectStatus().isUnauthorized();
-        client.post().uri("/api/v1/chat/conversations").header("X-Vingo-Agent-Key", "test-agent")
-                .exchange().expectStatus().isUnauthorized();
-    }
-    @Test void cookieSession_forwardsAuthenticatedToken() {
+    @Test void cookieSession_mintsAgentToken() {
         mode.set("json");
         String token = tokenFor(Role.BUYER);
         client.get().uri("/api/v1/chat/turns/" + UUID.randomUUID())
                 .header("Cookie", "vingo_session=" + token).exchange().expectStatus().isOk();
-        assertThat(headers.get().getFirst("Authorization")).isEqualTo("Bearer " + token);
+        assertThat(tokens().verify(headers.get().getFirst("Authorization").substring(7)))
+                .get().extracting(AgentTokens.Claims::sessionId).isEqualTo(session(token, Role.BUYER).sessionId());
     }
-    @Test void adminAudit_marksRequestsViaAgent() {
-        long before = jdbc.sql("SELECT count(*) FROM audit_log WHERE via_agent = true").query(Long.class).single();
-        client.get().uri("/api/v1/admin/audit-logs").header("Authorization", "Bearer " + tokenFor(Role.ADMIN))
-                .header("X-Vingo-Agent-Key", "test-agent").exchange().expectStatus().isOk();
-        assertThat(jdbc.sql("SELECT count(*) FROM audit_log WHERE via_agent = true").query(Long.class).single()).isEqualTo(before + 1);
+
+    @Test void agentToken_authenticatesAsUser_andMarksViaAgent() {
+        var user = session(tokenFor(Role.ADMIN), Role.ADMIN);
+        String token = tokens().issue(user);
+        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(token))
+                .exchange().expectStatus().isOk().expectBody().jsonPath("$.id").isEqualTo(user.userId().toString());
+        client.get().uri("/api/v1/admin/audit-logs").headers(h -> h.setBearerAuth(token)).exchange().expectStatus().isOk();
+        assertThat(jdbc.sql("SELECT count(*) FROM audit_log WHERE actor_id = :actor AND via_agent")
+                .param("actor", user.userId()).query(Long.class).single()).isEqualTo(1L);
+    }
+
+    @Test void agentToken_returns401_whenSignatureWrong() {
+        var other = new AgentTokens(SECRET + "-other", clock, JSON);
+        assertUnauthorized(other.issue(session(tokenFor(Role.BUYER), Role.BUYER)));
+    }
+
+    @Test void agentToken_returns401_whenExpired() {
+        var old = new AgentTokens(SECRET, java.time.Clock.offset(clock, java.time.Duration.ofSeconds(-331)), JSON);
+        assertUnauthorized(old.issue(session(tokenFor(Role.BUYER), Role.BUYER)));
+    }
+
+    @Test void agentToken_returns401_whenWrongAudience() throws Exception {
+        assertUnauthorized(mutatedToken("aud", "another-service", false));
+    }
+
+    @Test void agentToken_returns401_whenAlgNone() throws Exception {
+        assertUnauthorized(mutatedToken("alg", "none", true));
+    }
+
+    @Test void agentToken_returns401_whenSessionRevoked() {
+        String sessionToken = tokenFor(Role.BUYER);
+        String token = tokens().issue(session(sessionToken, Role.BUYER));
+        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(token)).exchange().expectStatus().isOk();
+        client.post().uri("/api/v1/auth/logout").headers(h -> h.setBearerAuth(sessionToken))
+                .exchange().expectStatus().isNoContent();
+        assertUnauthorized(token);
+    }
+
+    @Test void agentToken_rejected_onAuthEndpoints() {
+        String token = tokens().issue(session(tokenFor(Role.BUYER), Role.BUYER));
+        client.post().uri("/api/v1/auth/logout").headers(h -> h.setBearerAuth(token))
+                .exchange().expectStatus().isForbidden();
+        client.get().uri("/api/v1/me/sessions").headers(h -> h.setBearerAuth(token))
+                .exchange().expectStatus().isForbidden();
+        client.patch().uri("/api/v1/me").headers(h -> h.setBearerAuth(token))
+                .exchange().expectStatus().isForbidden();
+        client.delete().uri("/api/v1/me").headers(h -> h.setBearerAuth(token))
+                .exchange().expectStatus().isForbidden();
+    }
+
+    @Test void agentToken_rejected_onConversationEndpoints() {
+        client.post().uri("/api/v1/chat/conversations")
+                .headers(h -> h.setBearerAuth(tokens().issue(session(tokenFor(Role.BUYER), Role.BUYER))))
+                .exchange().expectStatus().isForbidden();
+    }
+
+    @Test void agentToken_notAcceptedFromCookie() {
+        client.get().uri("/api/v1/me").cookie("vingo_session", tokens().issue(session(tokenFor(Role.BUYER), Role.BUYER)))
+                .exchange().expectStatus().isUnauthorized();
+    }
+
+    private void assertUnauthorized(String token) {
+        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(token))
+                .exchange().expectStatus().isUnauthorized().expectBody().jsonPath("$.code").isEqualTo("UNAUTHORIZED");
+    }
+
+    private AgentTokens tokens() {
+        return new AgentTokens(SECRET, clock, JSON);
+    }
+
+    private AuthenticatedUser session(String token, Role role) {
+        return jdbc.sql("SELECT id, user_id, expires_at FROM login_session WHERE token_hash = :hash")
+                .param("hash", TokenSecrets.hash(token))
+                .query((rs, row) -> new AuthenticatedUser(rs.getObject("user_id", UUID.class), role,
+                        rs.getObject("id", UUID.class), rs.getObject("expires_at", java.time.OffsetDateTime.class)))
+                .single();
+    }
+
+    private String mutatedToken(String claim, String value, boolean header) throws Exception {
+        var encoder = java.util.Base64.getUrlEncoder().withoutPadding();
+        var decoder = java.util.Base64.getUrlDecoder();
+        var parts = tokens().issue(session(tokenFor(Role.BUYER), Role.BUYER)).split("\\.");
+        int index = header ? 0 : 1;
+        var json = (tools.jackson.databind.node.ObjectNode) JSON.readTree(decoder.decode(parts[index]));
+        json.put(claim, value);
+        parts[index] = encoder.encodeToString(JSON.writeValueAsBytes(json));
+        String unsigned = parts[0] + "." + parts[1];
+        var mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return unsigned + "." + encoder.encodeToString(mac.doFinal(unsigned.getBytes(StandardCharsets.US_ASCII)));
     }
     @Test void upload_rejectsOversizeAndUnsupportedFile() throws Exception {
         String token = tokenFor(Role.ADMIN);
@@ -180,9 +269,9 @@ class ChatProxyTest extends IntegrationTest {
         return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
     @Test void proxy_returns503_whenAgentUnavailable() throws Exception {
-        var unavailable = new ChatService("http://127.0.0.1:1", "test", tools.jackson.databind.json.JsonMapper.builder().build());
+        var unavailable = new ChatService("http://127.0.0.1:1", tokens(), JSON);
         var user = new vingo.shared.security.AuthenticatedUser(UUID.randomUUID(), Role.BUYER, UUID.randomUUID(), java.time.OffsetDateTime.now(clock));
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> unavailable.request("GET", "turns/" + UUID.randomUUID(), new byte[0], "", false, user, "test"))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> unavailable.request("GET", "turns/" + UUID.randomUUID(), new byte[0], "", false, user))
                 .isInstanceOfSatisfying(vingo.shared.error.DomainException.class, ex -> assertThat(ex.code()).isEqualTo(vingo.shared.error.ErrorCode.SERVICE_UNAVAILABLE));
     }
 }

@@ -35,7 +35,7 @@ class SessionAuthenticationFilterTest {
     private final ProblemAuthenticationHandlers problems = mock(ProblemAuthenticationHandlers.class);
     private final AuthCookies cookies = new AuthCookies(new AuthProperties(URI.create(origin), false,
             Duration.ofDays(7)), Clock.systemUTC());
-    private final SessionAuthenticationFilter filter = new SessionAuthenticationFilter(auth, cookies, problems, origin);
+    private final SessionAuthenticationFilter filter = new SessionAuthenticationFilter(auth, cookies, problems, origin, mock(vingo.shared.security.AgentTokens.class));
     private final MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/v1/auth/logout");
     private final MockHttpServletResponse response = new MockHttpServletResponse();
     private final MockFilterChain chain = new MockFilterChain();
