@@ -89,7 +89,7 @@ paths:
       description: |
         Gửi tin nhắn (tối đa 4000 ký tự), lựa chọn Ref và visible_action đang hiện; command_id nhận diện lượt gửi trùng.
         BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
-        Stream nguyên sự kiện turn.started, progress, text.delta, block, notice, turn.completed hoặc turn.failed; mỗi sự kiện có turn_id và seq. Lấy turn khi mất kết nối.
+        Stream nguyên sự kiện turn.started, progress, text.delta, text.reset, block, notice, turn.completed hoặc turn.failed; mỗi sự kiện có turn_id và seq. Lấy turn khi mất kết nối.
       parameters:
         - name: id
           in: path
@@ -129,7 +129,7 @@ paths:
       description: |
         Xác nhận đúng version của đề xuất đã lưu bằng command_id; buyer dành cho form thanh toán, confirm_phrase dành cho thao tác cần gõ lại tên.
         BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
-        Stream nguyên sự kiện turn.started, progress, text.delta, block, notice, turn.completed hoặc turn.failed; mỗi sự kiện có turn_id và seq. Lấy turn khi mất kết nối.
+        Stream nguyên sự kiện turn.started, progress, text.delta, text.reset, block, notice, turn.completed hoặc turn.failed; mỗi sự kiện có turn_id và seq. Lấy turn khi mất kết nối.
       parameters:
         - name: action_id
           in: path
