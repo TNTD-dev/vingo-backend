@@ -88,6 +88,8 @@ public class OrderReader {
                                     ORDER BY effective_from DESC LIMIT 1
                                 ) sp ON true
                                 WHERE ez.event_id = e.id
+                                  AND ez.sales_enabled = true
+                                  AND ez.ticket_type_id IS NOT NULL
                                   AND EXISTS (
                                       SELECT 1 FROM sku sk
                                       WHERE sk.event_id = e.id

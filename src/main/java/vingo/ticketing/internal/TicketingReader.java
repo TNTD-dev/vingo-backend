@@ -58,6 +58,8 @@ public class TicketingReader {
                                     ORDER BY effective_from DESC LIMIT 1
                                 ) sp2 ON true
                                 WHERE ez2.event_id = e.id
+                                  AND ez2.sales_enabled = true
+                                  AND ez2.ticket_type_id IS NOT NULL
                                   AND EXISTS (
                                       SELECT 1 FROM sku sk2
                                       WHERE sk2.event_id = e.id

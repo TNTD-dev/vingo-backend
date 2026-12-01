@@ -2296,6 +2296,8 @@ paths:
         Khu phải thuộc layout đã chọn của sự kiện.
         Hạng vé (ticket_type_id / price_tier_id) phải thuộc đúng sự kiện.
         Cho phép cấu hình chưa đủ khu trước bước công bố.
+        Các khu đang tắt bán (sales_enabled = false) bị bỏ khỏi danh sách gửi lên
+        vẫn giữ nguyên cấu hình hạng vé, display_name, SKU và trạng thái tắt bán đã lưu.
         Toàn bộ thay đổi trong cùng transaction; lỗi thì rollback.
         Search làm mới cache sau commit.
       parameters: [ { $ref: '#/components/parameters/EventId' } ]
@@ -2370,6 +2372,48 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /admin/events/{event_id}/zones/sales:
+    patch:
+      operationId: updateZoneSales
+      tags: [Admin Catalog]
+      x-required-role: ADMIN
+      summary: Bật hoặc tắt bán một hay nhiều khu của sự kiện DRAFT
+      description: >
+        Admin bật hoặc tắt mở bán (sales_enabled) cho một hay nhiều khu thuộc sơ đồ đã chọn
+        khi sự kiện còn ở trạng thái DRAFT, kể cả các khu chưa được gán hạng vé (ticket_type).
+        Trạng thái áp dụng độc lập theo từng sự kiện (event_zone.sales_enabled), không ảnh hưởng sự kiện khác dùng chung layout.
+        Kiểm tra toàn bộ danh sách zone_ids trước khi ghi: từ chối toàn bộ lô với 400 VALIDATION_ERROR
+        nếu danh sách rỗng, có phần tử trùng lặp, sự kiện chưa chọn seat_layout_id, hoặc có bất kỳ khu nào nằm ngoài layout đã chọn.
+        Sự kiện đã PUBLISHED hoặc CANCELLED trả 409 EVENT_LOCKED.
+        Khi đổi trạng thái bán, hệ thống giữ nguyên tồn kho, SKU và cấu hình giá đã lưu của khu;
+        khi bật bán lại một khu, cấu hình hạng vé và display_name đã lưu trước đó (nếu có) được dùng lại tự động.
+      parameters: [ { $ref: '#/components/parameters/EventId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ZoneSalesInput' }
+      responses:
+        '200':
+          description: Đã cập nhật trạng thái bán của các khu; trả về chi tiết sự kiện mới nhất.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventDetail' }
+        '400':
+          description: Danh sách khu rỗng, trùng lặp, sự kiện chưa chọn sơ đồ hoặc có khu ngoài sơ đồ đã chọn (VALIDATION_ERROR).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example: { title: Dữ liệu không hợp lệ, status: 400, code: VALIDATION_ERROR, detail: Khu không thuộc sơ đồ đã chọn của sự kiện hoặc bị trùng lặp. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Sự kiện không còn ở trạng thái DRAFT (EVENT_LOCKED).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example: { title: Sự kiện đã khóa, status: 409, code: EVENT_LOCKED, detail: Chỉ có thể bật hoặc tắt bán khu khi sự kiện còn DRAFT. }
   /admin/events/{event_id}/publish:
     post:
       operationId: publishEvent
@@ -2377,7 +2421,9 @@ paths:
       summary: DRAFT → PUBLISHED; các suất chuyển SCHEDULED
       description: >
         Công bố nguyên tử sự kiện DRAFT khi có ít nhất một suất chưa hủy, layout đã công bố,
-        sân còn hoạt động, thời gian suất hợp lệ (chưa qua giờ đóng bán) và mọi khu có hạng giá thuộc sự kiện.
+        sân còn hoạt động, thời gian suất hợp lệ (chưa qua giờ đóng bán), có ít nhất một khu bật bán (sales_enabled = true)
+        và mọi khu bật bán đều có hạng vé và mức giá hợp lệ thuộc sự kiện.
+        Các khu đã tắt bán (sales_enabled = false) không bắt buộc có hạng vé và được loại khỏi kênh bán công khai.
         Thiếu cấu hình trả 422 EVENT_INCOMPLETE. Suất DRAFT chuyển SCHEDULED;
         giữ nguyên tồn kho hiện có, kể cả BLOCKED, chỉ bổ sung dòng thiếu.
         Gửi lại sự kiện PUBLISHED trả dữ liệu hiện tại. CANCELLED trả EVENT_LOCKED.
@@ -3802,6 +3848,10 @@ components:
               type: array
               description: Cấu hình gán hạng vé (ticket_type) cho khu lưu trên server, chỉ trả ở API quản trị.
               items: { $ref: '#/components/schemas/ZonePriceInput' }
+            disabled_zone_ids:
+              type: array
+              description: Danh sách ID các khu đang tắt bán (sales_enabled = false) của sự kiện, chỉ trả ở API quản trị.
+              items: { type: string, format: uuid }
             price_tiers:
               type: array
               description: Danh sách hạng vé (ticket_type) và giá hiệu lực của sự kiện.
@@ -3816,6 +3866,22 @@ components:
             showtimes:
               type: array
               items: { $ref: '#/components/schemas/Showtime' }
+    ZoneSalesInput:
+      type: object
+      description: Đầu vào bật hoặc tắt bán một hay nhiều khu của sự kiện DRAFT.
+      required: [zone_ids, sales_enabled]
+      properties:
+        zone_ids:
+          type: array
+          minItems: 1
+          maxItems: 200
+          description: Danh sách ID các khu thuộc sơ đồ đã chọn của sự kiện (không rỗng, không trùng lặp).
+          items:
+            type: string
+            format: uuid
+        sales_enabled:
+          type: boolean
+          description: true để bật bán các khu trong danh sách, false để tắt bán.
     EventVisibilityInput:
       type: object
       description: Đầu vào ẩn hoặc hiển thị lại sự kiện đã công bố.

@@ -45,12 +45,18 @@ public class EventPublishingRepository {
                         v.deleted_at IS NOT NULL
                         OR s.ends_at <= :now OR s.ends_at <= s.starts_at
                         OR s.sale_closes_at <= :now OR s.sale_closes_at <= s.sale_opens_at OR s.sale_closes_at > s.ends_at
-                        OR NOT EXISTS (SELECT 1 FROM zone z WHERE z.seat_map_id = m.id)
+                        OR NOT EXISTS (
+                            SELECT 1 FROM zone z
+                            LEFT JOIN event_zone ez ON ez.zone_id = z.id AND ez.event_id = :event
+                            WHERE z.seat_map_id = m.id
+                              AND COALESCE(ez.sales_enabled, true) = true
+                        )
                         OR EXISTS (
                             SELECT 1 FROM zone z
                             LEFT JOIN event_zone ez ON ez.zone_id = z.id AND ez.event_id = :event
                             LEFT JOIN ticket_type tt ON tt.id = ez.ticket_type_id AND tt.event_id = :event
                             WHERE z.seat_map_id = m.id
+                              AND COALESCE(ez.sales_enabled, true) = true
                               AND (tt.id IS NULL OR NOT EXISTS (SELECT 1 FROM ticket_type_price ttp WHERE ttp.ticket_type_id = tt.id))
                         )
                     )

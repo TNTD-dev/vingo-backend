@@ -130,6 +130,7 @@ class SeatmapRepository {
                                tt.id AS tier_id, tt.name AS tier_name, sp.price, tt.color
                         FROM zone z
                         JOIN event_zone ez ON ez.event_id = :eventId AND ez.zone_id = z.id
+                                          AND ez.sales_enabled = true AND ez.ticket_type_id IS NOT NULL
                         LEFT JOIN ticket_type tt ON tt.id = ez.ticket_type_id
                         LEFT JOIN sku sk ON sk.event_id = :eventId AND sk.zone_id = z.id AND sk.ticket_type_id = tt.id
                         LEFT JOIN LATERAL (
@@ -156,6 +157,7 @@ class SeatmapRepository {
                         FROM zone z
                         JOIN seat s ON s.zone_id = z.id
                         JOIN event_zone ez ON ez.event_id = :eventId AND ez.zone_id = z.id
+                                          AND ez.sales_enabled = true AND ez.ticket_type_id IS NOT NULL
                         LEFT JOIN sku sk ON sk.event_id = :eventId AND sk.seat_id = s.id AND sk.ticket_type_id = ez.ticket_type_id
                         LEFT JOIN ticket_type tt ON tt.id = COALESCE(sk.ticket_type_id, ez.ticket_type_id)
                         LEFT JOIN LATERAL (
@@ -250,6 +252,7 @@ class SeatmapRepository {
                                COUNT(s.id) FILTER (WHERE ss.seat_id IS NULL) AS missing_seats
                         FROM zone z
                         JOIN event_zone ez ON ez.event_id = :eventId AND ez.zone_id = z.id
+                                          AND ez.sales_enabled = true AND ez.ticket_type_id IS NOT NULL
                         LEFT JOIN ticket_type tt ON tt.id = ez.ticket_type_id
                         LEFT JOIN sku sk ON sk.event_id = :eventId AND sk.zone_id = z.id AND sk.ticket_type_id = tt.id
                         LEFT JOIN LATERAL (
@@ -288,6 +291,8 @@ class SeatmapRepository {
                         SELECT s.id, s.row_label, s.number
                         FROM showtime sh
                         JOIN zone z ON z.seat_map_id = sh.seat_map_id AND z.id = :zoneId AND z.kind = 'SEATED'
+                        JOIN event_zone ez ON ez.event_id = sh.event_id AND ez.zone_id = z.id
+                                          AND ez.sales_enabled = true AND ez.ticket_type_id IS NOT NULL
                         JOIN seat s ON s.zone_id = z.id
                         JOIN seat_inventory ss ON ss.showtime_id = sh.id AND ss.seat_id = s.id AND %s
                         WHERE sh.id = :showtimeId

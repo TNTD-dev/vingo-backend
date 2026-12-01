@@ -105,12 +105,31 @@ public class EventRepository {
     }
 
     public List<ZonePriceChange> findZonePrices(UUID event) {
-        return jdbc.sql("SELECT zone_id, ticket_type_id, display_name FROM event_zone WHERE event_id = :event ORDER BY zone_id")
+        return jdbc.sql("""
+                SELECT zone_id, ticket_type_id, display_name
+                FROM event_zone
+                WHERE event_id = :event
+                  AND ticket_type_id IS NOT NULL
+                ORDER BY zone_id
+                """)
                 .param("event", event)
                 .query((rs, row) -> new ZonePriceChange(
                         rs.getObject("zone_id", UUID.class),
                         rs.getObject("ticket_type_id", UUID.class),
                         rs.getString("display_name")))
+                .list();
+    }
+
+    public List<UUID> findDisabledZoneIds(UUID event) {
+        return jdbc.sql("""
+                SELECT zone_id
+                FROM event_zone
+                WHERE event_id = :event
+                  AND sales_enabled = false
+                ORDER BY zone_id
+                """)
+                .param("event", event)
+                .query(UUID.class)
                 .list();
     }
 

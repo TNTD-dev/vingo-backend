@@ -243,6 +243,41 @@ public class EventPricingService {
         return preview;
     }
 
+    @Transactional
+    public void updateZoneSales(UUID eventId, List<UUID> zoneIds, Boolean salesEnabled) {
+        var event = events.lockById(eventId)
+                .orElseThrow(() -> new DomainException(ErrorCode.NOT_FOUND, "Không tìm thấy sự kiện."));
+        if (!"DRAFT".equals(event.status())) {
+            throw new DomainException(ErrorCode.EVENT_LOCKED,
+                    "Chỉ có thể bật hoặc tắt bán khu khi sự kiện còn DRAFT.");
+        }
+        if (salesEnabled == null) {
+            throw invalid("Thiếu trạng thái mở bán khu.");
+        }
+        if (zoneIds == null || zoneIds.isEmpty()) {
+            throw invalid("Danh sách khu không được để trống.");
+        }
+        UUID seatMapId = pricing.findEventSeatMapId(eventId)
+                .orElseThrow(() -> invalid("Sự kiện chưa chọn sơ đồ ghế."));
+        Set<UUID> validZoneIds = pricing.findUsedZoneIds(eventId);
+        Set<UUID> seen = new HashSet<>();
+        for (UUID zoneId : zoneIds) {
+            if (zoneId == null) {
+                throw invalid("Danh sách khu không được chứa phần tử null.");
+            }
+            if (!seen.add(zoneId)) {
+                throw invalid("Danh sách khu có phần tử trùng lặp.");
+            }
+            if (!validZoneIds.contains(zoneId)) {
+                throw invalid("Khu không thuộc sơ đồ đã chọn của sự kiện.");
+            }
+        }
+
+        OffsetDateTime now = clock.instant().atOffset(ZoneOffset.UTC);
+        pricing.updateZoneSales(eventId, seatMapId, zoneIds, salesEnabled);
+        finishChange(eventId, now, "Đã cập nhật trạng thái bán khu");
+    }
+
     @Transactional(readOnly = true)
     public EventDetails.ZoneSkuPreviewResult previewZonePrices(UUID eventId, List<ZonePriceChange> input) {
         events.findById(eventId)
