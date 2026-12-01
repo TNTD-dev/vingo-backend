@@ -360,7 +360,7 @@ public class BookingRepository {
                         FROM seat_inventory si
                         JOIN showtime st ON st.id = si.showtime_id
                         JOIN zone z ON z.id = si.zone_id AND z.seat_map_id = st.seat_map_id
-                        LEFT JOIN event_zone ez ON ez.event_id = st.event_id AND ez.zone_id = z.id
+                        LEFT JOIN event_zone ez ON ez.event_id = st.event_id AND ez.zone_id = z.id AND ez.sales_enabled = true
                         LEFT JOIN sku sk ON sk.event_id = st.event_id
                                         AND sk.ticket_type_id = ez.ticket_type_id
                                         AND sk.seat_id = si.seat_id
@@ -394,7 +394,7 @@ public class BookingRepository {
                         FROM standing_inventory stock
                         JOIN showtime st ON st.id = stock.showtime_id
                         JOIN zone z ON z.id = stock.zone_id AND z.seat_map_id = st.seat_map_id
-                        LEFT JOIN event_zone ez ON ez.event_id = st.event_id AND ez.zone_id = z.id
+                        LEFT JOIN event_zone ez ON ez.event_id = st.event_id AND ez.zone_id = z.id AND ez.sales_enabled = true
                         LEFT JOIN sku sk ON sk.event_id = st.event_id
                                         AND sk.ticket_type_id = ez.ticket_type_id
                                         AND sk.zone_id = z.id

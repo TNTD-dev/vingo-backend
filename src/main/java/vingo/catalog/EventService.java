@@ -235,6 +235,7 @@ public class EventService {
                 java.util.List.copyOf(repository.findShowtimes(eventId)),
                 repository.findSelection(eventId).orElse(null),
                 repository.findZonePrices(eventId),
+                java.util.List.copyOf(repository.findDisabledZoneIds(eventId)),
                 repository.countSkus(eventId)
         );
     }

@@ -138,6 +138,8 @@ class EventSearchRepository {
                                      ORDER BY effective_from DESC LIMIT 1
                                  ) pt ON true
                                  WHERE ez.event_id = e.id
+                                   AND ez.sales_enabled = true
+                                   AND ez.ticket_type_id IS NOT NULL
                                    AND EXISTS (
                                        SELECT 1 FROM sku sk
                                        WHERE sk.event_id = e.id
@@ -213,6 +215,8 @@ class EventSearchRepository {
                             ORDER BY effective_from DESC LIMIT 1
                         ) pt ON true
                         WHERE ez.event_id = e.id
+                          AND ez.sales_enabled = true
+                          AND ez.ticket_type_id IS NOT NULL
                           AND EXISTS (
                               SELECT 1 FROM sku sk
                               WHERE sk.event_id = e.id

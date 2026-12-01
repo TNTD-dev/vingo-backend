@@ -234,8 +234,50 @@ public class EventPricingRepository {
                 .list();
     }
 
+    private record ExistingZone(UUID zoneId, UUID ticketTypeId, boolean salesEnabled) {}
+
+    public void updateZoneSales(UUID eventId, UUID seatMapId, List<UUID> zoneIds, boolean salesEnabled) {
+        if (!salesEnabled) {
+            for (UUID zoneId : zoneIds) {
+                jdbc.sql("""
+                        INSERT INTO event_zone (event_id, zone_id, seat_map_id, ticket_type_id, display_name, sales_enabled)
+                        VALUES (:eventId, :zoneId, :seatMapId, NULL, NULL, false)
+                        ON CONFLICT (event_id, zone_id) DO UPDATE
+                            SET sales_enabled = false
+                        """)
+                        .param("eventId", eventId)
+                        .param("zoneId", zoneId)
+                        .param("seatMapId", seatMapId)
+                        .update();
+            }
+            return;
+        }
+
+        var arrayParam = new org.springframework.jdbc.support.SqlArrayValue("uuid", zoneIds.toArray());
+        jdbc.sql("""
+                DELETE FROM event_zone
+                WHERE event_id = :eventId
+                  AND zone_id = ANY(:zoneIds)
+                  AND ticket_type_id IS NULL
+                  AND display_name IS NULL
+                """)
+                .param("eventId", eventId)
+                .param("zoneIds", arrayParam)
+                .update();
+
+        jdbc.sql("""
+                UPDATE event_zone
+                SET sales_enabled = true
+                WHERE event_id = :eventId
+                  AND zone_id = ANY(:zoneIds)
+                """)
+                .param("eventId", eventId)
+                .param("zoneIds", arrayParam)
+                .update();
+    }
+
     public void replaceZonePrices(UUID eventId, UUID seatMapId, List<ZonePriceChange> input) {
-        if (input.isEmpty()) {
+        if (seatMapId == null && input.isEmpty()) {
             jdbc.sql("""
                     DELETE FROM sku s
                     WHERE s.event_id = :eventId
@@ -250,16 +292,18 @@ public class EventPricingRepository {
             return;
         }
 
-        // Xóa các khu không còn nằm trong cấu hình mới hoặc đổi hạng vé; giữ nguyên SKU của cặp (khu, hạng) không đổi
+        // Xóa các khu bật bán không còn nằm trong cấu hình mới hoặc dọn SKU cũ khi đổi hạng vé;
+        // giữ nguyên cấu hình, trạng thái và SKU của các khu đang tắt bán bị bỏ khỏi danh sách gửi lên.
         var existing = jdbc.sql("""
-                SELECT zone_id, ticket_type_id
+                SELECT zone_id, ticket_type_id, sales_enabled
                 FROM event_zone
                 WHERE event_id = :eventId
                 """)
                 .param("eventId", eventId)
-                .query((rs, row) -> java.util.Map.entry(
+                .query((rs, row) -> new ExistingZone(
                         rs.getObject("zone_id", UUID.class),
-                        rs.getObject("ticket_type_id", UUID.class)))
+                        rs.getObject("ticket_type_id", UUID.class),
+                        rs.getBoolean("sales_enabled")))
                 .list();
 
         java.util.Map<UUID, UUID> desiredByZone = new java.util.HashMap<>();
@@ -268,38 +312,26 @@ public class EventPricingRepository {
         }
 
         for (var oldEntry : existing) {
-            UUID oldZoneId = oldEntry.getKey();
-            UUID oldTierId = oldEntry.getValue();
-            UUID desiredTierId = desiredByZone.get(oldZoneId);
-            if (!oldTierId.equals(desiredTierId)) {
-                jdbc.sql("""
-                        DELETE FROM sku s
-                        USING seat se
-                        WHERE s.event_id = :eventId
-                          AND s.ticket_type_id = :ticketTypeId
-                          AND s.seat_id = se.id
-                          AND se.zone_id = :zoneId
-                          AND NOT EXISTS (SELECT 1 FROM order_seat os WHERE os.sku_id = s.id)
-                        """)
-                        .param("eventId", eventId)
-                        .param("ticketTypeId", oldTierId)
-                        .param("zoneId", oldZoneId)
-                        .update();
-                jdbc.sql("""
-                        DELETE FROM sku s
-                        WHERE s.event_id = :eventId
-                          AND s.ticket_type_id = :ticketTypeId
-                          AND s.zone_id = :zoneId
-                          AND NOT EXISTS (SELECT 1 FROM order_standing ost WHERE ost.sku_id = s.id)
-                        """)
-                        .param("eventId", eventId)
-                        .param("ticketTypeId", oldTierId)
-                        .param("zoneId", oldZoneId)
-                        .update();
+            UUID oldZoneId = oldEntry.zoneId();
+            UUID oldTierId = oldEntry.ticketTypeId();
+            boolean inDesired = desiredByZone.containsKey(oldZoneId);
+            if (!inDesired) {
+                if (!oldEntry.salesEnabled()) {
+                    continue;
+                }
+                if (oldTierId != null) {
+                    deleteUnusedZoneSkus(eventId, oldZoneId, oldTierId);
+                }
                 jdbc.sql("DELETE FROM event_zone WHERE event_id = :eventId AND zone_id = :zoneId")
                         .param("eventId", eventId)
                         .param("zoneId", oldZoneId)
                         .update();
+                continue;
+            }
+
+            UUID desiredTierId = desiredByZone.get(oldZoneId);
+            if (oldTierId != null && !java.util.Objects.equals(oldTierId, desiredTierId)) {
+                deleteUnusedZoneSkus(eventId, oldZoneId, oldTierId);
             }
         }
 
@@ -349,6 +381,33 @@ public class EventPricingRepository {
                     .param("zoneId", item.zoneId())
                     .update();
         }
+    }
+
+    private void deleteUnusedZoneSkus(UUID eventId, UUID zoneId, UUID ticketTypeId) {
+        jdbc.sql("""
+                DELETE FROM sku s
+                USING seat se
+                WHERE s.event_id = :eventId
+                  AND s.ticket_type_id = :ticketTypeId
+                  AND s.seat_id = se.id
+                  AND se.zone_id = :zoneId
+                  AND NOT EXISTS (SELECT 1 FROM order_seat os WHERE os.sku_id = s.id)
+                """)
+                .param("eventId", eventId)
+                .param("ticketTypeId", ticketTypeId)
+                .param("zoneId", zoneId)
+                .update();
+        jdbc.sql("""
+                DELETE FROM sku s
+                WHERE s.event_id = :eventId
+                  AND s.ticket_type_id = :ticketTypeId
+                  AND s.zone_id = :zoneId
+                  AND NOT EXISTS (SELECT 1 FROM order_standing ost WHERE ost.sku_id = s.id)
+                """)
+                .param("eventId", eventId)
+                .param("ticketTypeId", ticketTypeId)
+                .param("zoneId", zoneId)
+                .update();
     }
 
     private static void requireOneRow(int changed) {

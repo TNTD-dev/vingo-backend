@@ -32,6 +32,7 @@ final class MetricSources {
             FROM seat_inventory si
             JOIN showtime s ON s.id = si.showtime_id AND s.cancelled_at IS NULL
             JOIN event_zone ez ON ez.event_id = s.event_id AND ez.zone_id = si.zone_id
+                              AND ez.sales_enabled = true AND ez.ticket_type_id IS NOT NULL
             GROUP BY s.event_id, s.id, si.zone_id, ez.ticket_type_id, s.starts_at
             UNION ALL
             SELECT s.event_id, s.id AS showtime_id, z.zone_id, ez.ticket_type_id AS price_tier_id, s.starts_at,
@@ -39,6 +40,7 @@ final class MetricSources {
             FROM standing_inventory z
             JOIN showtime s ON s.id = z.showtime_id AND s.cancelled_at IS NULL
             JOIN event_zone ez ON ez.event_id = s.event_id AND ez.zone_id = z.zone_id
+                              AND ez.sales_enabled = true AND ez.ticket_type_id IS NOT NULL
             """;
 
     static final String CHECKINS = """

@@ -354,6 +354,7 @@ class AdminVenueController implements AdminCatalogApi {
                         .priceTierId(price.priceTierId())
                         .ticketTypeId(price.priceTierId())
                         .displayName(price.displayName())).toList())
+                .disabledZoneIds(result.disabledZoneIds())
                 .id(header.id())
                 .status(EventStatus.fromValue(header.status()))
                 .visible(header.visible())
@@ -543,6 +544,18 @@ class AdminVenueController implements AdminCatalogApi {
         var changes = toZonePriceChanges(input);
         var preview = eventPricing.previewZonePrices(eventId, changes);
         return ResponseEntity.ok(toZoneSkuPreview(preview));
+    }
+
+    @Override
+    public ResponseEntity<EventDetail> updateZoneSales(
+            UUID eventId,
+            vingo.api.model.ZoneSalesInput input
+    ) {
+        if (input == null) {
+            throw new DomainException(ErrorCode.VALIDATION_ERROR, "Thiếu dữ liệu bật/tắt bán khu.");
+        }
+        eventPricing.updateZoneSales(eventId, input.getZoneIds(), input.getSalesEnabled());
+        return ResponseEntity.ok(toAdminEventDetail(eventService.getDetails(eventId)));
     }
 
     private static List<ZonePriceChange> toZonePriceChanges(List<ZonePriceInput> input) {
