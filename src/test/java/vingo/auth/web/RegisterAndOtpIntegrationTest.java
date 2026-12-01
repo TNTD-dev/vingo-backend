@@ -25,11 +25,10 @@ import vingo.api.model.ForgotPasswordRequest;
 import vingo.api.model.LoginRequest;
 import vingo.api.model.OtpSession;
 import vingo.api.model.Problem;
-import vingo.api.model.RefreshTokenRequest;
 import vingo.api.model.RegisterRequest;
 import vingo.api.model.ResendOtpRequest;
 import vingo.api.model.ResetPasswordRequest;
-import vingo.api.model.TokenPair;
+import vingo.api.model.LoginResult;
 import vingo.api.model.User;
 import vingo.api.model.VerifyOtpRequest;
 import vingo.notifications.internal.DeliveryException;
@@ -55,7 +54,6 @@ class RegisterAndOtpIntegrationTest extends IntegrationTest {
     private static final String RESEND_OTP = "/api/v1/auth/otp/resend";
     private static final String FORGOT_PASSWORD = "/api/v1/auth/password/forgot";
     private static final String RESET_PASSWORD = "/api/v1/auth/password/reset";
-    private static final String REFRESH = "/api/v1/auth/refresh";
     private static final String LOGIN = "/api/v1/auth/login";
     private static final String PASSWORD = "StrongPassword#2026";
     private static final Pattern OTP_PATTERN = Pattern.compile("<strong>(\\d{6})</strong>");
@@ -88,6 +86,8 @@ class RegisterAndOtpIntegrationTest extends IntegrationTest {
         assertThat(session.getOtpSessionId()).isNotNull();
         assertThat(session.getChannel()).isEqualTo(OtpSession.ChannelEnum.EMAIL);
         assertThat(session.getExpiresAt()).isNotNull();
+        assertThat(jdbc.sql("SELECT target_email FROM otp_verification WHERE id = :id")
+                .param("id", session.getOtpSessionId()).query(String.class).single()).isEqualTo(normalizedEmail);
 
         java.time.OffsetDateTime emailVerifiedAt = jdbc.sql("SELECT email_verified_at FROM user_account WHERE email = :email")
                 .param("email", normalizedEmail)
@@ -126,7 +126,7 @@ class RegisterAndOtpIntegrationTest extends IntegrationTest {
     }
 
     @Test
-    void register_returns409_whenEmailOrVerifiedPhoneAlreadyTaken() {
+    void register_rejectsDuplicateEmail_andAcceptsSharedContactPhone() {
         String email = "dup." + UUID.randomUUID() + "@vingo.local";
         String phone = "+84" + randomPhone().substring(1);
 
@@ -145,18 +145,10 @@ class RegisterAndOtpIntegrationTest extends IntegrationTest {
         assertThat(emailConflict).isNotNull();
         assertThat(emailConflict.getCode()).isEqualTo(Problem.CodeEnum.EMAIL_TAKEN);
 
-        jdbc.sql("UPDATE user_account SET phone_verified_at = :now WHERE email = :email")
-                .param("now", java.time.OffsetDateTime.now(clock)).param("email", email).update();
-
-        Problem phoneConflict = client.post().uri(REGISTER)
-                .body(new RegisterRequest("Third User", "other." + UUID.randomUUID() + "@vingo.local", phone, PASSWORD))
-                .exchange()
-                .expectStatus().isEqualTo(HttpStatus.CONFLICT)
-                .expectBody(Problem.class)
-                .returnResult()
-                .getResponseBody();
-        assertThat(phoneConflict).isNotNull();
-        assertThat(phoneConflict.getCode()).isEqualTo(Problem.CodeEnum.PHONE_TAKEN);
+        OtpSession session = registerUser("other." + UUID.randomUUID() + "@vingo.local", phone);
+        assertThat(session.getChannel()).isEqualTo(OtpSession.ChannelEnum.EMAIL);
+        assertThat(jdbc.sql("SELECT count(*) FROM user_account WHERE phone = :phone")
+                .param("phone", phone).query(Integer.class).single()).isEqualTo(2);
     }
 
     @Test
@@ -215,17 +207,21 @@ class RegisterAndOtpIntegrationTest extends IntegrationTest {
                 .exchange()
                 .expectStatus().isOk()
                 .expectHeader().exists(HttpHeaders.SET_COOKIE)
-                .expectBody(TokenPair.class)
+                .expectBody(LoginResult.class)
                 .returnResult();
 
-        TokenPair tokens = verifyResult.getResponseBody();
+        LoginResult tokens = verifyResult.getResponseBody();
         assertThat(tokens).isNotNull();
-        assertThat(tokens.getAccessToken()).isNotBlank();
-        assertThat(tokens.getRefreshToken()).isNotBlank();
+        assertThat(sessionToken(verifyResult.getResponseHeaders())).hasSize(43);
+        assertThat(verifyResult.getResponseHeaders().getOrEmpty(HttpHeaders.SET_COOKIE))
+                .anyMatch(header -> header.startsWith("vingo_device="));
+        assertThat(jdbc.sql("SELECT count(*) FROM user_device WHERE user_id=:id")
+                .param("id", tokens.getUser().getId()).query(Integer.class).single()).isOne();
+        assertThat(jdbc.sql("SELECT count(*) FROM notification_outbox WHERE recipient=:email AND template='NEW_DEVICE'")
+                .param("email", email).query(Integer.class).single()).isZero();
         assertThat(tokens.getUser().getEmail()).isEqualTo(email);
         assertThat(tokens.getUser().getEmailVerified()).isTrue();
         assertThat(tokens.getUser().getRole()).isEqualTo(User.RoleEnum.BUYER);
-        assertThat(tokens.getUser().getPhoneVerified()).isFalse();
 
         // Dùng lại phiên OTP đã xác thực phải bị từ chối
         Problem reused = client.post().uri(VERIFY_OTP)
@@ -323,6 +319,8 @@ class RegisterAndOtpIntegrationTest extends IntegrationTest {
                 .returnResult()
                 .getResponseBody();
         assertThat(resent).isNotNull();
+        assertThat(jdbc.sql("SELECT target_email FROM otp_verification WHERE id = :id")
+                .param("id", resent.getOtpSessionId()).query(String.class).single()).isEqualTo(email);
 
         assertThat(mailSender.sent).hasSize(2);
         String secondOtp = extractOtp(mailSender.sent.getLast().payload().html());
@@ -421,14 +419,13 @@ class RegisterAndOtpIntegrationTest extends IntegrationTest {
         OtpSession verifySession = registerUser(email, randomPhone());
         String verifyOtp = extractOtp(mailSender.sent.getLast().payload().html());
 
-        TokenPair initialTokens = client.post().uri(VERIFY_OTP)
+        var initialLogin = client.post().uri(VERIFY_OTP)
                 .body(new VerifyOtpRequest(verifySession.getOtpSessionId(), verifyOtp))
                 .exchange()
                 .expectStatus().isOk()
-                .expectBody(TokenPair.class)
-                .returnResult()
-                .getResponseBody();
-        assertThat(initialTokens).isNotNull();
+                .expectBody(LoginResult.class)
+                .returnResult();
+        String token = sessionToken(initialLogin.getResponseHeaders());
 
         OtpSession resetSession = client.post().uri(FORGOT_PASSWORD)
                 .body(new ForgotPasswordRequest(email))
@@ -439,6 +436,8 @@ class RegisterAndOtpIntegrationTest extends IntegrationTest {
                 .getResponseBody();
         assertThat(resetSession).isNotNull();
         assertThat(resetSession.getOtpSessionId()).isNotNull();
+        assertThat(jdbc.sql("SELECT target_email FROM otp_verification WHERE id = :id")
+                .param("id", resetSession.getOtpSessionId()).query(String.class).single()).isEqualTo(email);
         String resetOtp = extractOtp(mailSender.sent.getLast().payload().html());
 
         // Không được dùng phiên RESET cho /auth/otp/verify
@@ -458,13 +457,9 @@ class RegisterAndOtpIntegrationTest extends IntegrationTest {
                 .exchange()
                 .expectStatus().isNoContent();
 
-        // Cả access token và refresh token cũ đều mất hiệu lực.
-        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(initialTokens.getAccessToken()))
+        // Phiên đã cấp qua OTP bị thu hồi.
+        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(token))
                 .exchange().expectStatus().isUnauthorized();
-        client.post().uri(REFRESH)
-                .body(new RefreshTokenRequest(initialTokens.getRefreshToken()))
-                .exchange()
-                .expectStatus().isUnauthorized();
 
         // Mật khẩu cũ không còn dùng được, mật khẩu mới đăng nhập thành công
         client.post().uri(LOGIN)
@@ -500,6 +495,91 @@ class RegisterAndOtpIntegrationTest extends IntegrationTest {
                 .getResponseBody();
         assertThat(invalidReset).isNotNull();
         assertThat(invalidReset.getCode()).isEqualTo(Problem.CodeEnum.OTP_INVALID);
+    }
+
+    @Test
+    void emailOtpEndpoints_rejectMissingSessionWithoutSendingMail() {
+        // Legacy PHONE rows are removed by the migration, so their IDs no longer resolve.
+        UUID session = UUID.randomUUID();
+
+        client.post().uri(VERIFY_OTP).body(new VerifyOtpRequest(session, "123456"))
+                .exchange().expectStatus().isBadRequest().expectBody().jsonPath("$.code").isEqualTo("OTP_INVALID");
+        client.post().uri(RESEND_OTP).body(new ResendOtpRequest(session))
+                .exchange().expectStatus().isBadRequest().expectBody().jsonPath("$.code").isEqualTo("OTP_INVALID");
+        client.post().uri(RESET_PASSWORD).body(new ResetPasswordRequest(session, "123456", PASSWORD))
+                .exchange().expectStatus().isBadRequest().expectBody().jsonPath("$.code").isEqualTo("OTP_INVALID");
+        assertThat(mailSender.sent).isEmpty();
+    }
+
+    @Test
+    void verifyAndResendOtp_rejectCodeSentToPreviousEmail_withoutActivatingAccount() {
+        String email = "old." + UUID.randomUUID() + "@vingo.local";
+        OtpSession session = registerUser(email, randomPhone());
+        String otp = extractOtp(mailSender.sent.getLast().payload().html());
+        UUID user = jdbc.sql("SELECT user_id FROM otp_verification WHERE id = :id")
+                .param("id", session.getOtpSessionId()).query(UUID.class).single();
+        jdbc.sql("UPDATE user_account SET email = :email WHERE id = :id")
+                .param("email", "new." + UUID.randomUUID() + "@vingo.local").param("id", user).update();
+        clock.advance(Duration.ofSeconds(31));
+
+        client.post().uri(VERIFY_OTP).body(new VerifyOtpRequest(session.getOtpSessionId(), otp))
+                .exchange().expectStatus().isBadRequest().expectBody().jsonPath("$.code").isEqualTo("OTP_INVALID");
+        client.post().uri(RESEND_OTP).body(new ResendOtpRequest(session.getOtpSessionId()))
+                .exchange().expectStatus().isBadRequest().expectBody().jsonPath("$.code").isEqualTo("OTP_INVALID");
+
+        assertThat(mailSender.sent).hasSize(1);
+        assertThat(jdbc.sql("SELECT email_verified_at IS NULL FROM user_account WHERE id = :id")
+                .param("id", user).query(Boolean.class).single()).isTrue();
+        assertThat(jdbc.sql("SELECT count(*) FROM login_session WHERE user_id = :id")
+                .param("id", user).query(Integer.class).single()).isZero();
+        assertThat(jdbc.sql("SELECT count(*) FROM otp_verification WHERE user_id = :id")
+                .param("id", user).query(Integer.class).single()).isOne();
+        assertThat(jdbc.sql("SELECT target_email = :email AND consumed_at IS NULL AND attempts = 0 FROM otp_verification WHERE id = :id")
+                .param("email", email).param("id", session.getOtpSessionId()).query(Boolean.class).single()).isTrue();
+    }
+
+    @Test
+    void resetAndResendOtp_rejectCodeSentToPreviousEmail_andNewEmailCanResetPassword() {
+        String email = "old.reset." + UUID.randomUUID() + "@vingo.local";
+        OtpSession verification = registerUser(email, randomPhone());
+        String verifyOtp = extractOtp(mailSender.sent.getLast().payload().html());
+        var login = client.post().uri(VERIFY_OTP).body(new VerifyOtpRequest(verification.getOtpSessionId(), verifyOtp))
+                .exchange().expectStatus().isOk().expectBody(LoginResult.class).returnResult();
+        UUID user = login.getResponseBody().getUser().getId();
+        String token = sessionToken(login.getResponseHeaders());
+        OtpSession reset = client.post().uri(FORGOT_PASSWORD).body(new ForgotPasswordRequest(email))
+                .exchange().expectStatus().isAccepted().expectBody(OtpSession.class).returnResult().getResponseBody();
+        String oldOtp = extractOtp(mailSender.sent.getLast().payload().html());
+        String originalHash = jdbc.sql("SELECT password_hash FROM user_account WHERE id = :id")
+                .param("id", user).query(String.class).single();
+        String newEmail = "new.reset." + UUID.randomUUID() + "@vingo.local";
+        jdbc.sql("UPDATE user_account SET email = :email WHERE id = :id")
+                .param("email", newEmail).param("id", user).update();
+        clock.advance(Duration.ofSeconds(31));
+
+        client.post().uri(RESET_PASSWORD).body(new ResetPasswordRequest(reset.getOtpSessionId(), oldOtp, "NewPassword#2026"))
+                .exchange().expectStatus().isBadRequest().expectBody().jsonPath("$.code").isEqualTo("OTP_INVALID");
+        client.post().uri(RESEND_OTP).body(new ResendOtpRequest(reset.getOtpSessionId()))
+                .exchange().expectStatus().isBadRequest().expectBody().jsonPath("$.code").isEqualTo("OTP_INVALID");
+
+        assertThat(mailSender.sent).hasSize(2);
+        assertThat(jdbc.sql("SELECT password_hash FROM user_account WHERE id = :id")
+                .param("id", user).query(String.class).single()).isEqualTo(originalHash);
+        assertThat(jdbc.sql("SELECT target_email = :email AND consumed_at IS NULL AND attempts = 0 FROM otp_verification WHERE id = :id")
+                .param("email", email).param("id", reset.getOtpSessionId()).query(Boolean.class).single()).isTrue();
+        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(token)).exchange().expectStatus().isOk();
+
+        OtpSession next = client.post().uri(FORGOT_PASSWORD).body(new ForgotPasswordRequest(newEmail))
+                .exchange().expectStatus().isAccepted().expectBody(OtpSession.class).returnResult().getResponseBody();
+        assertThat(jdbc.sql("SELECT target_email FROM otp_verification WHERE id = :id")
+                .param("id", next.getOtpSessionId()).query(String.class).single()).isEqualTo(newEmail);
+        assertThat(mailSender.sent.getLast().payload().recipient()).isEqualTo(newEmail);
+        String newOtp = extractOtp(mailSender.sent.getLast().payload().html());
+        client.post().uri(RESET_PASSWORD).body(new ResetPasswordRequest(next.getOtpSessionId(), newOtp, "NewPassword#2026"))
+                .exchange().expectStatus().isNoContent();
+        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(token)).exchange().expectStatus().isUnauthorized();
+        client.post().uri(LOGIN).body(new LoginRequest(newEmail, "NewPassword#2026"))
+                .exchange().expectStatus().isOk();
     }
 
     private OtpSession registerUser(String email, String phone) {

@@ -17,6 +17,7 @@ services:
       # Caddy thiết lập X-Forwarded-For và cổng API chỉ mở trên mạng nội bộ.
       SERVER_FORWARD_HEADERS_STRATEGY: native
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      AGENT_URL: ${AGENT_URL:-http://agent:8090}
     deploy:
       replicas: 2
     healthcheck:
@@ -35,11 +36,15 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
 
-  # Bật khi repo vingo-agent có image trên GHCR.
-  # agent:
-  #   image: ghcr.io/tntd-dev/vingo-agent:${AGENT_TAG:-latest}
-  #   restart: unless-stopped
-  #   env_file: .env.agent
+  # Trợ lý chat (repo vingo-agent): chỉ mạng nội bộ, api gọi qua AGENT_URL.
+  # Workflow của vingo-agent tự migrate và deploy service này (truyền AGENT_TAG theo commit).
+  agent:
+    image: ghcr.io/tntd-dev/vingo-agent:${AGENT_TAG:-staging}
+    restart: unless-stopped
+    # Không bắt buộc để deploy của backend/web không hỏng khi server chưa tạo file này.
+    env_file:
+      - path: .env.agent
+        required: false
 
   # Giao diện web (repo vingo-web): Caddy phục vụ file tĩnh, Caddy ngoài chuyển mọi đường dẫn
   # không phải API vào đây. Workflow của vingo-web tự deploy service này (truyền WEB_TAG theo commit).

@@ -49,9 +49,9 @@ public class EventPublishingRepository {
                         OR EXISTS (
                             SELECT 1 FROM zone z
                             LEFT JOIN event_zone ez ON ez.zone_id = z.id AND ez.event_id = :event
-                            LEFT JOIN sku sk ON sk.id = ez.sku_id AND sk.event_id = :event
+                            LEFT JOIN ticket_type tt ON tt.id = ez.ticket_type_id AND tt.event_id = :event
                             WHERE z.seat_map_id = m.id
-                              AND (sk.id IS NULL OR NOT EXISTS (SELECT 1 FROM sku_price sp WHERE sp.sku_id = sk.id))
+                              AND (tt.id IS NULL OR NOT EXISTS (SELECT 1 FROM ticket_type_price ttp WHERE ttp.ticket_type_id = tt.id))
                         )
                     )
                 )
@@ -163,6 +163,38 @@ public class EventPublishingRepository {
                 .param("actor", actor)
                 .param("id", id)
                 .param("reason", reason)
+                .param("now", now)
+                .update();
+    }
+
+    public void updateVisibility(UUID id, boolean visible, OffsetDateTime now) {
+        jdbc.sql("UPDATE event SET visible = :visible, updated_at = :now WHERE id = :id")
+                .param("visible", visible)
+                .param("now", now)
+                .param("id", id)
+                .update();
+    }
+
+    public void auditEventVisibility(
+            UUID actor,
+            UUID id,
+            String reason,
+            boolean beforeVisible,
+            boolean afterVisible,
+            OffsetDateTime now
+    ) {
+        jdbc.sql("""
+                INSERT INTO audit_log (actor_id, action, entity, entity_id, reason, via_agent, at, before, after)
+                VALUES (:actor, 'UPDATE_EVENT_VISIBILITY', 'event', :id, :reason, :viaAgent, :now,
+                        jsonb_build_object('visible', :beforeVisible),
+                        jsonb_build_object('visible', :afterVisible))
+                """)
+                .param("actor", actor)
+                .param("id", id)
+                .param("reason", reason)
+                .param("viaAgent", vingo.shared.security.AgentRequest.isViaAgent())
+                .param("beforeVisible", beforeVisible)
+                .param("afterVisible", afterVisible)
                 .param("now", now)
                 .update();
     }

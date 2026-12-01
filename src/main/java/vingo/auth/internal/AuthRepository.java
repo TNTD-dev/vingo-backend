@@ -1,7 +1,6 @@
 package vingo.auth.internal;
 
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -13,6 +12,8 @@ import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
+import vingo.api.model.SessionInfo;
+import vingo.shared.security.AuthenticatedUser;
 import vingo.auth.AuthUser;
 import vingo.shared.security.Role;
 
@@ -27,7 +28,7 @@ public class AuthRepository {
 
     private static final String ACCOUNT_COLUMNS = """
             id, email, phone, full_name, avatar_url, role, deleted_at, email_verified_at,
-            admin_locked, locked_until, phone_verified_at IS NOT NULL AS phone_verified
+            admin_locked, locked_until
             """;
 
     private final JdbcClient jdbc;
@@ -42,7 +43,7 @@ public class AuthRepository {
     public Optional<AuthUser> findByGoogleSubject(String subject) {
         return jdbc.sql("SELECT " + ACCOUNT_COLUMNS + " FROM user_account WHERE google_sub = :subject FOR UPDATE")
                 .param("subject", subject)
-                .query(this::account).optional();
+                .query((rs, row) -> account(rs, false)).optional();
     }
 
     /** Tạo tài khoản BUYER qua Google (email đã được Google xác minh). Trả rỗng nếu email hoặc subject đã có. */
@@ -60,26 +61,19 @@ public class AuthRepository {
                 .param("name", name)
                 .param("avatar", avatar == null ? null : avatar.toString())
                 .param("now", now)
-                .query(this::account).optional();
+                .query((rs, row) -> account(rs, false)).optional();
     }
 
-    /** Tìm và khoá tài khoản theo email (không phân biệt hoa/thường) hoặc SĐT đã xác minh. */
-    public Optional<PasswordAccount> findForPasswordLogin(String identifier) {
-        String predicate = "lower(email) = lower(:identifier)";
-        if (!identifier.contains("@")) {
-            var phone = PhoneNumbers.normalize(identifier);
-            if (phone.isEmpty()) return Optional.empty();
-            identifier = phone.get();
-            predicate = "phone_verified_at IS NOT NULL AND phone = :identifier";
-        }
+    /** Tìm và khoá tài khoản theo email (không phân biệt hoa/thường). */
+    public Optional<PasswordAccount> findForPasswordLogin(String email) {
         return jdbc.sql("""
                         SELECT %s, password_hash
                         FROM user_account
-                        WHERE %s
+                        WHERE lower(email) = lower(:email)
                         FOR UPDATE
-                        """.formatted(ACCOUNT_COLUMNS, predicate))
-                .param("identifier", identifier)
-                .query((rs, row) -> new PasswordAccount(account(rs, row), rs.getString("password_hash")))
+                        """.formatted(ACCOUNT_COLUMNS))
+                .param("email", email)
+                .query((rs, row) -> new PasswordAccount(account(rs, row), rs.getString("password_hash"), rs.getBoolean("admin_locked")))
                 .optional();
     }
 
@@ -124,44 +118,95 @@ public class AuthRepository {
                 .param("user", userId).param("now", now).update();
     }
 
-    /** Lưu hash refresh token của phiên mới và trả về id phiên. */
-    public UUID createSession(UUID userId, String tokenHash, OffsetDateTime expiresAt) {
-        return jdbc.sql("""
-                        INSERT INTO login_session (user_id, token_hash, expires_at)
-                        VALUES (:user, :hash, :expires)
-                        RETURNING id
-                        """)
-                .param("user", userId)
-                .param("hash", tokenHash)
-                .param("expires", expiresAt)
-                .query(UUID.class)
-                .single();
+    public void createSession(UUID userId, String tokenHash, OffsetDateTime now, OffsetDateTime expiresAt,
+                              String agent, String ip) {
+        jdbc.sql("""
+                INSERT INTO login_session (user_id, token_hash, created_at, expires_at, last_seen_at, user_agent, last_ip)
+                VALUES (:user, :hash, :now, :expires, :now, left(:agent, 512), CAST(:ip AS inet))
+                """).param("user", userId).param("hash", tokenHash).param("now", now).param("expires", expiresAt)
+                .param("agent", agent).param("ip", ip).update();
     }
 
-    /** Xoay refresh token tại chỗ nếu phiên và tài khoản còn hiệu lực. */
-    public Optional<RotatedSession> rotate(String oldHash, String newHash, OffsetDateTime now) {
+    /** Gọi dưới khoá user; chỉ trả true khi vừa thêm thiết bị và đã có thiết bị khác. */
+    public boolean recordDevice(UUID userId, String hash, OffsetDateTime now) {
+        int added = jdbc.sql("""
+                INSERT INTO user_device (user_id, device_hash, created_at, last_seen_at)
+                VALUES (:user, :hash, :now, :now) ON CONFLICT (user_id, device_hash) DO NOTHING
+                """).param("user", userId).param("hash", hash).param("now", now).update();
+        if (added == 0) {
+            jdbc.sql("""
+                    UPDATE user_device SET last_seen_at = greatest(last_seen_at, :now)
+                    WHERE user_id = :user AND device_hash = :hash
+                    """).param("user", userId).param("hash", hash).param("now", now).update();
+            return false;
+        }
+        return jdbc.sql("SELECT EXISTS (SELECT 1 FROM user_device WHERE user_id = :user AND device_hash <> :hash)")
+                .param("user", userId).param("hash", hash).query(Boolean.class).single();
+    }
+
+    public Optional<AuthenticatedUser> authenticate(String hash, OffsetDateTime now,
+                                                   String agent, String ip, boolean recordActivity) {
+        // Use the same snapshot for identity and the conditional activity write.
         return jdbc.sql("""
-                        UPDATE login_session s SET token_hash = :newHash
-                        FROM user_account u
-                        WHERE s.token_hash = :oldHash AND s.expires_at > :now
-                          AND s.user_id = u.id
-                          AND u.deleted_at IS NULL AND u.email_verified_at IS NOT NULL AND NOT u.admin_locked
-                          AND (u.locked_until IS NULL OR u.locked_until <= :now)
-                        RETURNING s.id AS session_id, s.expires_at, u.id, u.email, u.phone, u.full_name,
-                                  u.avatar_url, u.role, u.deleted_at, u.email_verified_at, u.admin_locked,
-                                  u.locked_until, u.phone_verified_at IS NOT NULL AS phone_verified
-                        """)
-                .param("newHash", newHash)
-                .param("oldHash", oldHash)
-                .param("now", now)
-                .query((rs, row) -> new RotatedSession(rs.getObject("session_id", UUID.class),
-                        rs.getObject("expires_at", OffsetDateTime.class), account(rs, row)))
-                .optional();
+                WITH valid AS MATERIALIZED (
+                    SELECT s.id, s.user_id, s.expires_at, s.last_seen_at, u.role
+                    FROM login_session s JOIN user_account u ON u.id = s.user_id
+                    WHERE s.token_hash = :hash AND s.expires_at > :now
+                      AND u.deleted_at IS NULL AND u.email_verified_at IS NOT NULL AND NOT u.admin_locked
+                ), touched AS (
+                    UPDATE login_session s SET last_seen_at = :now, user_agent = left(:agent, 512), last_ip = CAST(:ip AS inet)
+                    FROM valid v WHERE :recordActivity AND s.id = v.id AND s.token_hash = :hash
+                      AND v.last_seen_at <= :cutoff AND s.last_seen_at <= :cutoff
+                )
+                SELECT id, user_id, role, expires_at FROM valid
+                """).param("hash", hash).param("now", now)
+                .param("recordActivity", recordActivity).param("cutoff", now.minusMinutes(5)).param("agent", agent)
+                .param("ip", LoginClient.normalizeIp(ip))
+                .query((rs, row) -> new AuthenticatedUser(rs.getObject("user_id", UUID.class),
+                        Role.valueOf(rs.getString("role")), rs.getObject("id", UUID.class),
+                        rs.getObject("expires_at", OffsetDateTime.class))).optional();
+    }
+
+    public Optional<AuthenticatedUser> authenticateAgent(UUID userId, UUID sessionId, Role role, OffsetDateTime now) {
+        return jdbc.sql("""
+                SELECT s.expires_at
+                FROM login_session s JOIN user_account u ON u.id = s.user_id
+                WHERE s.id = :sid AND s.user_id = :user AND s.expires_at > :now
+                  AND u.role = CAST(:role AS user_role)
+                  AND u.deleted_at IS NULL AND u.email_verified_at IS NOT NULL AND NOT u.admin_locked
+                """).param("sid", sessionId).param("user", userId).param("now", now).param("role", role.name())
+                .query((rs, row) -> new AuthenticatedUser(userId, role, sessionId,
+                        rs.getObject("expires_at", OffsetDateTime.class))).optional();
+    }
+
+    public List<SessionInfo> sessions(UUID user, UUID current, OffsetDateTime now) {
+        return jdbc.sql("""
+                SELECT id, created_at, last_seen_at, expires_at, user_agent, host(last_ip) AS ip FROM login_session
+                WHERE user_id = :user AND expires_at > :now
+                ORDER BY last_seen_at DESC, created_at DESC, id DESC
+                """).param("user", user).param("now", now)
+                .query((rs, row) -> {
+                    UUID id = rs.getObject("id", UUID.class);
+                    return new SessionInfo(id, rs.getString("user_agent"), rs.getString("ip"),
+                            rs.getObject("created_at", OffsetDateTime.class),
+                            rs.getObject("last_seen_at", OffsetDateTime.class), rs.getObject("expires_at", OffsetDateTime.class),
+                            current.equals(id));
+                }).list();
+    }
+
+    public boolean replaceToken(UUID user, UUID session, String hash) {
+        if (jdbc.sql("UPDATE login_session SET token_hash = :hash WHERE user_id = :user AND id = :id")
+                .param("user", user).param("id", session).param("hash", hash).update() == 0) {
+            return false;
+        }
+        jdbc.sql("DELETE FROM login_session WHERE user_id = :user AND id <> :id")
+                .param("user", user).param("id", session).update();
+        return true;
     }
 
     /** Đăng xuất = xoá phiên; allDevices xoá mọi phiên của đúng user. */
-    public void revoke(UUID userId, UUID sessionId, boolean allDevices) {
-        jdbc.sql("""
+    public int revoke(UUID userId, UUID sessionId, boolean allDevices) {
+        return jdbc.sql("""
                         DELETE FROM login_session
                         WHERE user_id = :user AND (:allDevices OR id = CAST(:session AS uuid))
                         """)
@@ -174,28 +219,28 @@ public class AuthRepository {
     public Optional<EditableAccount> findEditableAccount(UUID userId) {
         return jdbc.sql("SELECT " + ACCOUNT_COLUMNS + ", password_hash FROM user_account WHERE id = :id FOR UPDATE")
                 .param("id", userId)
-                .query((rs, row) -> new EditableAccount(account(rs, row), rs.getString("password_hash")))
+                .query((rs, row) -> new EditableAccount(account(rs, row), rs.getString("password_hash"), rs.getBoolean("admin_locked")))
                 .optional();
     }
 
     public void updateAccount(UUID userId, String fullName, String phone, String passwordHash,
-                              boolean phoneChanged, OffsetDateTime now) {
+                              OffsetDateTime now) {
         jdbc.sql("""
                         UPDATE user_account SET full_name = :name, phone = :phone,
-                            phone_verified_at = CASE WHEN :phoneChanged THEN NULL ELSE phone_verified_at END,
                             password_hash = COALESCE(:passwordHash, password_hash), updated_at = :now
                         WHERE id = :id
                         """)
                 .param("name", fullName).param("phone", phone).param("passwordHash", passwordHash)
-                .param("phoneChanged", phoneChanged)
                 .param("now", now).param("id", userId).update();
     }
 
     /** Ẩn danh hoá tài khoản: giữ hàng để khoá ngoại của OTP và đơn vẫn đúng, xoá mọi dữ liệu cá nhân. */
     public void deleteAccount(UUID userId, OffsetDateTime now) {
+        jdbc.sql("DELETE FROM attendee_profile WHERE user_id = :id").param("id", userId).update();
+        jdbc.sql("DELETE FROM user_device WHERE user_id = :id").param("id", userId).update();
         jdbc.sql("""
                         UPDATE user_account SET email = 'deleted+' || id || '@invalid.local', phone = NULL,
-                            phone_verified_at = NULL, full_name = 'Deleted user', password_hash = NULL,
+                            full_name = 'Deleted user', password_hash = NULL,
                             google_sub = NULL, avatar_url = NULL, locked_until = NULL,
                             failed_login_count = 0, last_failed_login_at = NULL,
                             deleted_at = :now, updated_at = :now
@@ -204,10 +249,14 @@ public class AuthRepository {
                 .param("now", now).param("id", userId).update();
     }
 
-    public record EditableAccount(AuthUser user, String passwordHash) {}
+    public record EditableAccount(AuthUser user, String passwordHash, boolean adminLocked) {}
 
     /** Ánh xạ tài khoản; trạng thái suy ra từ các cột mốc thời gian tại thời điểm đọc. */
     private AuthUser account(ResultSet rs, int row) throws SQLException {
+        return account(rs, true);
+    }
+
+    private AuthUser account(ResultSet rs, boolean checkTemporaryLock) throws SQLException {
         String avatar = rs.getString("avatar_url");
         OffsetDateTime now = OffsetDateTime.now(clock);
         OffsetDateTime lockedUntil = rs.getObject("locked_until", OffsetDateTime.class);
@@ -216,26 +265,19 @@ public class AuthRepository {
             status = "DELETED";
         } else if (rs.getObject("email_verified_at", OffsetDateTime.class) == null) {
             status = "UNVERIFIED";
-        } else if (rs.getBoolean("admin_locked") || (lockedUntil != null && lockedUntil.isAfter(now))) {
+        } else if (rs.getBoolean("admin_locked") || (checkTemporaryLock && lockedUntil != null && lockedUntil.isAfter(now))) {
             status = "LOCKED";
         } else {
             status = "ACTIVE";
         }
         return new AuthUser(rs.getObject("id", UUID.class), rs.getString("email"), rs.getString("phone"),
                 rs.getString("full_name"), avatar == null ? null : URI.create(avatar),
-                Role.valueOf(rs.getString("role")), status, rs.getBoolean("phone_verified"));
+                Role.valueOf(rs.getString("role")), status);
     }
 
     public boolean existsByEmail(String email) {
         return jdbc.sql("SELECT EXISTS (SELECT 1 FROM user_account WHERE lower(email) = lower(:email))")
                 .param("email", email)
-                .query(Boolean.class)
-                .single();
-    }
-
-    public boolean existsByPhone(String phone) {
-        return jdbc.sql("SELECT EXISTS (SELECT 1 FROM user_account WHERE phone = :phone AND phone_verified_at IS NOT NULL)")
-                .param("phone", PhoneNumbers.normalize(phone).orElse(phone))
                 .query(Boolean.class)
                 .single();
     }
@@ -257,21 +299,18 @@ public class AuthRepository {
                 .single();
     }
 
-    /**
-     * Ghi một lần gửi OTP. Mỗi lần gửi là một dòng mới; {@code usable = false} dùng để ghi lượt đã bị từ chối
-     * (đếm vào hạn mức nhưng không cho nhập mã).
-     */
-    public OtpRecord createOtp(UUID userId, OtpPurpose purpose, UUID clientKey, String phone, String codeHash,
+    /** Ghi lượt gửi OTP email; phiên gửi lại chỉ có hiệu lực sau khi gửi thành công. */
+    public OtpRecord createOtp(UUID userId, OtpPurpose purpose, String targetEmail, UUID clientKey, String codeHash,
                                OffsetDateTime now, OffsetDateTime expiresAt, boolean usable) {
         return jdbc.sql("""
-                        INSERT INTO otp_verification (user_id, purpose, phone, client_key, code_hash, sent_at, expires_at, delivered)
-                        VALUES (:userId, CAST(:purpose AS otp_purpose), :phone, :clientKey, :codeHash, :now, :expiresAt,
+                        INSERT INTO otp_verification (user_id, purpose, target_email, client_key, code_hash, sent_at, expires_at, delivered)
+                        VALUES (:userId, CAST(:purpose AS otp_purpose), :targetEmail, :clientKey, :codeHash, :now, :expiresAt,
                                 :usable)
-                        RETURNING id, user_id, purpose, phone, client_key, code_hash, attempts, sent_at, expires_at, consumed_at
+                        RETURNING id, user_id, purpose, target_email, client_key, code_hash, attempts, sent_at, expires_at, consumed_at
                         """)
                 .param("userId", userId)
                 .param("purpose", purpose.name())
-                .param("phone", phone)
+                .param("targetEmail", targetEmail)
                 .param("clientKey", clientKey)
                 .param("codeHash", codeHash)
                 .param("now", now)
@@ -281,13 +320,13 @@ public class AuthRepository {
                 .single();
     }
 
-    /** Khoá dòng OTP và tài khoản chủ để kiểm tra trong transaction. */
+    /** Khoá dòng OTP để kiểm tra trong transaction; service khoá tài khoản chủ sau đó. */
     public Optional<OtpWithUser> findOtpForUpdate(UUID otpId) {
         return jdbc.sql("""
-                        SELECT o.id, o.user_id, o.purpose, o.phone, o.client_key, o.code_hash, o.attempts,
+                        SELECT o.id, o.user_id, o.purpose, o.target_email, o.client_key, o.code_hash, o.attempts,
                                o.sent_at, o.expires_at, o.consumed_at
                         FROM otp_verification o
-                        WHERE o.id = :id
+                        WHERE o.id = :id AND o.purpose IN ('VERIFY', 'RESET')
                         FOR UPDATE OF o
                         """)
                 .param("id", otpId)
@@ -304,17 +343,6 @@ public class AuthRepository {
                         """)
                 .param("user", userId).param("purpose", purpose.name())
                 .query(UUID.class).optional();
-    }
-
-    public Optional<OtpRecord> latestOtp(UUID userId, OtpPurpose purpose) {
-        return jdbc.sql("""
-                        SELECT id, user_id, purpose, phone, client_key, code_hash, attempts, sent_at, expires_at, consumed_at
-                        FROM otp_verification
-                        WHERE user_id = :user AND purpose = CAST(:purpose AS otp_purpose) AND delivered
-                        ORDER BY sent_at DESC, id DESC LIMIT 1
-                        """)
-                .param("user", userId).param("purpose", purpose.name())
-                .query(AuthRepository::otp).optional();
     }
 
     public void markOtpDelivered(UUID id) {
@@ -370,12 +398,11 @@ public class AuthRepository {
                 .optional();
     }
 
-    /** Đặt mật khẩu mới, tăng auth_version để vô hiệu JWT cũ và gỡ khoá tạm do sai mật khẩu. */
+    /** Đặt mật khẩu mới và gỡ khoá tạm do sai mật khẩu. */
     public void updatePasswordAndUnlock(UUID userId, String passwordHash, OffsetDateTime now) {
         jdbc.sql("""
                         UPDATE user_account
                         SET password_hash = :passwordHash,
-                            auth_version = auth_version + 1,
                             locked_until = NULL,
                             failed_login_count = 0,
                             last_failed_login_at = NULL,
@@ -388,90 +415,24 @@ public class AuthRepository {
                 .update();
     }
 
-    /** Khoá phạm vi gửi ngay cả khi user chưa có phiên; băm số trước khi đưa vào khoá. */
-    public void lockPhoneOtpScope(String scope) {
-        long key = UUID.nameUUIDFromBytes(("phone-otp:" + scope).getBytes(StandardCharsets.UTF_8))
-                .getMostSignificantBits();
-        jdbc.sql("SELECT pg_advisory_xact_lock(:key)").param("key", key).query((rs, row) -> true).single();
-    }
-
-    /** Thời điểm các lần gửi SMS gần nhất của user, mới nhất trước. */
-    public List<OffsetDateTime> recentPhoneSendsByUser(UUID userId, OffsetDateTime since, int limit) {
-        return jdbc.sql("""
-                SELECT sent_at FROM otp_verification
-                WHERE user_id = :user AND purpose = 'PHONE' AND sent_at > :since
-                ORDER BY sent_at DESC LIMIT :limit
-                """).param("user", userId).param("since", since).param("limit", limit)
-                .query(OffsetDateTime.class).list();
-    }
-
-    /** Thời điểm các lần gửi SMS gần nhất của một IP đã băm, trên mọi user và số đích. */
-    public List<OffsetDateTime> recentPhoneSendsByClient(UUID clientKey, OffsetDateTime since, int limit) {
-        return jdbc.sql("""
-                SELECT sent_at FROM otp_verification
-                WHERE purpose = 'PHONE' AND client_key = :clientKey AND sent_at > :since
-                ORDER BY sent_at DESC LIMIT :limit
-                """).param("clientKey", clientKey).param("since", since).param("limit", limit)
-                .query(OffsetDateTime.class).list();
-    }
-
-    /** Thời điểm các lần gửi SMS gần nhất tới một số, trên mọi user. */
-    public List<OffsetDateTime> recentPhoneSendsByPhone(String phone, OffsetDateTime since, int limit) {
-        return jdbc.sql("""
-                SELECT sent_at FROM otp_verification
-                WHERE purpose = 'PHONE' AND phone = :phone AND sent_at > :since
-                ORDER BY sent_at DESC LIMIT :limit
-                """).param("phone", phone).param("since", since).param("limit", limit)
-                .query(OffsetDateTime.class).list();
-    }
-
-    /** Kiểm tra số đã xác minh của người khác. */
-    public boolean isPhoneVerifiedByOther(UUID userId, String phone) {
-        return jdbc.sql("""
-                SELECT EXISTS (SELECT 1 FROM user_account
-                WHERE phone = :phone AND phone_verified_at IS NOT NULL AND id <> :user)
-                """).param("phone", phone).param("user", userId).query(Boolean.class).single();
-    }
-
-    /** Ghi số E.164 đã xác minh; unique index quyết định chủ sở hữu khi tranh chấp. */
-    public AuthUser verifyPhone(UUID userId, String phone, OffsetDateTime now) {
-        return jdbc.sql("""
-                UPDATE user_account SET phone = :phone, phone_verified_at = :now, updated_at = :now WHERE id = :id
-                RETURNING
-                        """ + ACCOUNT_COLUMNS)
-                .param("phone", phone).param("now", now).param("id", userId)
-                .query(this::account).single();
-    }
-
-    /** Đọc cờ xác minh SĐT cho cổng giữ ghế; user không tồn tại trả false. */
-    public boolean isPhoneVerified(UUID userId) {
-        return jdbc.sql("""
-                SELECT EXISTS (SELECT 1 FROM user_account
-                WHERE id = :id AND phone IS NOT NULL AND phone_verified_at IS NOT NULL)
-                """).param("id", userId).query(Boolean.class).single();
-    }
-
     private static OtpRecord otp(ResultSet rs, int row) throws SQLException {
         return new OtpRecord(rs.getObject("id", UUID.class), rs.getObject("user_id", UUID.class),
-                OtpPurpose.valueOf(rs.getString("purpose")), rs.getString("phone"),
+                OtpPurpose.valueOf(rs.getString("purpose")), rs.getString("target_email"),
                 rs.getObject("client_key", UUID.class), rs.getString("code_hash"), rs.getInt("attempts"),
                 rs.getObject("sent_at", OffsetDateTime.class), rs.getObject("expires_at", OffsetDateTime.class),
                 rs.getObject("consumed_at", OffsetDateTime.class));
     }
 
-    public enum OtpPurpose { VERIFY, RESET, PHONE }
+    public enum OtpPurpose { VERIFY, RESET }
 
-    public record RotatedSession(UUID id, OffsetDateTime expiresAt, AuthUser account) {
-    }
-
-    public record PasswordAccount(AuthUser user, String passwordHash) {
+    public record PasswordAccount(AuthUser user, String passwordHash, boolean adminLocked) {
     }
 
     public record OtpRecord(
             UUID id,
             UUID userId,
             OtpPurpose purpose,
-            String phone,
+            String targetEmail,
             UUID clientKey,
             String codeHash,
             int attempts,

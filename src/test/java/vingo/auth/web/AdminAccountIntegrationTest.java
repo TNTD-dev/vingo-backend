@@ -15,7 +15,6 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import vingo.api.model.AdminAccount;
 import vingo.api.model.AdminAccountPage;
 import vingo.api.model.LoginRequest;
-import vingo.api.model.TokenPair;
 import vingo.auth.internal.AdminAccountRepository;
 import vingo.shared.security.Role;
 import vingo.support.IntegrationTest;
@@ -82,34 +81,34 @@ class AdminAccountIntegrationTest extends IntegrationTest {
         var old = login(id);
         var promoted = update(admin, id, Map.of("role", "ADMIN", "reason", "Phụ trách vận hành"));
         assertThat(promoted.getRole()).isEqualTo(AdminAccount.RoleEnum.ADMIN);
-        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(old.getAccessToken()))
+        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(old))
                 .exchange().expectStatus().isUnauthorized();
-        client.post().uri("/api/v1/auth/refresh").body(Map.of("refresh_token", old.getRefreshToken()))
+        client.get().uri("/api/v1/me/sessions").headers(h -> h.setBearerAuth(old))
                 .exchange().expectStatus().isUnauthorized();
         var elevated = login(id);
-        client.get().uri(ROOT).headers(h -> h.setBearerAuth(elevated.getAccessToken()))
+        client.get().uri(ROOT).headers(h -> h.setBearerAuth(elevated))
                 .exchange().expectStatus().isOk();
         update(admin, id, Map.of("role", "BUYER", "reason", "Kết thúc phân công"));
-        client.get().uri(ROOT).headers(h -> h.setBearerAuth(elevated.getAccessToken()))
+        client.get().uri(ROOT).headers(h -> h.setBearerAuth(elevated))
                 .exchange().expectStatus().isUnauthorized();
         assertThat(jdbc.sql("SELECT count(*) FROM audit_log WHERE entity_id = :id AND action = 'UPDATE_ACCOUNT'")
                 .param("id", id).query(Long.class).single()).isEqualTo(2);
     }
 
     @Test
-    void lock_blocksLoginAndRefresh_unlockDoesNotRestoreOldJwt() {
+    void lock_blocksLoginAndSessions_unlockDoesNotRestoreOldSession() {
         String admin = tokenFor(Role.ADMIN);
         UUID id = user("lock");
         var old = login(id);
         assertThat(update(admin, id, Map.of("locked", true, "reason", "Tạm ngừng truy cập")).getAdminLocked()).isTrue();
         client.post().uri("/api/v1/auth/login").body(new LoginRequest(email(id), "Password#2026"))
                 .exchange().expectStatus().isEqualTo(423);
-        client.post().uri("/api/v1/auth/refresh").body(Map.of("refresh_token", old.getRefreshToken()))
+        client.get().uri("/api/v1/me/sessions").headers(h -> h.setBearerAuth(old))
                 .exchange().expectStatus().isUnauthorized();
         update(admin, id, Map.of("locked", false, "reason", "Cho phép truy cập lại"));
-        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(old.getAccessToken()))
+        client.get().uri("/api/v1/me").headers(h -> h.setBearerAuth(old))
                 .exchange().expectStatus().isUnauthorized();
-        assertThat(login(id).getAccessToken()).isNotBlank();
+        assertThat(login(id)).isNotBlank();
     }
 
     @Test
@@ -143,7 +142,10 @@ class AdminAccountIntegrationTest extends IntegrationTest {
         jdbc.sql("UPDATE user_account SET email_verified_at = NULL WHERE id = :id").param("id", id).update();
         client.patch().uri(ROOT + "/" + id).headers(h -> h.setBearerAuth(admin))
                 .body(Map.of("locked", false, "reason", "Test")).exchange().expectStatus().isBadRequest();
-        jdbc.sql("UPDATE user_account SET email_verified_at = :now, deleted_at = :now WHERE id = :id")
+        jdbc.sql("""
+                UPDATE user_account SET email_verified_at = :now, deleted_at = :now,
+                    password_hash = NULL, google_sub = NULL, phone = NULL, avatar_url = NULL WHERE id = :id
+                """)
                 .param("now", java.time.OffsetDateTime.now(clock)).param("id", id).update();
         client.patch().uri(ROOT + "/" + id).headers(h -> h.setBearerAuth(admin))
                 .body(Map.of("locked", false, "reason", "Test")).exchange().expectStatus().isBadRequest();
@@ -151,7 +153,11 @@ class AdminAccountIntegrationTest extends IntegrationTest {
                 .param("now", java.time.OffsetDateTime.now(clock))
                 .param("sub", UUID.randomUUID().toString()).param("id", id).update();
         client.patch().uri(ROOT + "/" + id).headers(h -> h.setBearerAuth(admin))
-                .body(Map.of("role", "ADMIN", "reason", "Test")).exchange().expectStatus().isBadRequest();
+                .body(Map.of("role", "ADMIN", "reason", "Test")).exchange().expectStatus().isBadRequest()
+                .expectBody().jsonPath("$.code").isEqualTo("VALIDATION_ERROR")
+                .jsonPath("$.detail").isEqualTo("Tài khoản cần thiết lập mật khẩu trước khi được cấp ADMIN");
+        assertThat(jdbc.sql("SELECT role::text FROM user_account WHERE id = :id")
+                .param("id", id).query(String.class).single()).isEqualTo("BUYER");
         update(admin, id, Map.of("locked", true, "reason", "Test"));
         update(admin, id, Map.of("locked", true, "reason", "Test"));
         assertThat(jdbc.sql("SELECT count(*) FROM audit_log WHERE entity_id = :id")
@@ -160,8 +166,8 @@ class AdminAccountIntegrationTest extends IntegrationTest {
 
     private UUID user(String name) {
         return jdbc.sql("""
-                INSERT INTO user_account (email, full_name, password_hash, role, email_verified_at, phone, phone_verified_at)
-                VALUES (:email, :name, :hash, 'BUYER', :now, :phone, :now) RETURNING id
+                INSERT INTO user_account (email, full_name, password_hash, role, email_verified_at, phone)
+                VALUES (:email, :name, :hash, 'BUYER', :now, :phone) RETURNING id
                 """).param("email", name + UUID.randomUUID() + "@accounts.test").param("name", name)
                 .param("phone", vingo.support.CatalogFixture.uniquePhone())
                 .param("now", java.time.OffsetDateTime.now(clock))
@@ -170,9 +176,9 @@ class AdminAccountIntegrationTest extends IntegrationTest {
 
     private String email(UUID id) { return jdbc.sql("SELECT email FROM user_account WHERE id = :id").param("id", id).query(String.class).single(); }
 
-    private TokenPair login(UUID id) {
-        return client.post().uri("/api/v1/auth/login").body(new LoginRequest(email(id), "Password#2026"))
-                .exchange().expectStatus().isOk().expectBody(TokenPair.class).returnResult().getResponseBody();
+    private String login(UUID id) {
+        return sessionToken(client.post().uri("/api/v1/auth/login").body(new LoginRequest(email(id), "Password#2026"))
+                .exchange().expectStatus().isOk().returnResult(Void.class).getResponseHeaders());
     }
 
     private AdminAccount update(String token, UUID id, Map<String, ?> body) {

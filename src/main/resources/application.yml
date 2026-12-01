@@ -1,5 +1,7 @@
 # Cấu hình chung cho mọi profile. Secret chỉ đọc từ biến môi trường.
 spring:
+  autoconfigure:
+    exclude: org.springframework.boot.security.autoconfigure.UserDetailsServiceAutoConfiguration
   application:
     name: vingo-backend
   threads:
@@ -38,10 +40,6 @@ server:
   shutdown: graceful
 
 vingo:
-  jwt:
-    secret: ${JWT_SECRET:}
-    issuer: vingo
-    access-token-ttl: PT15M
   qr:
     secret: ${QR_SECRET:}
   hold:
@@ -82,7 +80,8 @@ vingo:
   auth:
     frontend-return-url: ${AUTH_FRONTEND_RETURN_URL:http://localhost:3000/auth/google}
     secure-cookies: ${AUTH_SECURE_COOKIES:true}
-    refresh-token-ttl: ${AUTH_REFRESH_TOKEN_TTL:P30D}
+    session-ttl: ${AUTH_SESSION_TTL:P7D}
+    stream-max: ${AUTH_STREAM_MAX:PT15M}
     login:
       max-attempts: ${AUTH_LOGIN_MAX_ATTEMPTS:5}
       attempt-window: ${AUTH_LOGIN_ATTEMPT_WINDOW:PT15M}
@@ -95,24 +94,6 @@ vingo:
       resend-window: ${AUTH_OTP_RESEND_WINDOW:PT15M}
       register-max-per-window: ${AUTH_OTP_REGISTER_MAX:10}
       register-window: ${AUTH_OTP_REGISTER_WINDOW:PT1M}
-    phone-otp:
-      resend-cooldown: ${AUTH_PHONE_OTP_RESEND_COOLDOWN:PT60S}
-      user-max-per-window: ${AUTH_PHONE_OTP_USER_MAX:5}
-      phone-max-per-window: ${AUTH_PHONE_OTP_PHONE_MAX:5}
-      ip-max-per-window: ${AUTH_PHONE_OTP_IP_MAX:20}
-      window: ${AUTH_PHONE_OTP_WINDOW:PT24H}
-  # SMS OTP xác minh số điện thoại. provider: speedsms (gọi SpeedSMS, tốn tiền), log (chỉ profile local/test,
-  # không gọi ra ngoài, in mã ra log) hoặc demo (không gửi SMS, trả mã trong header X-Demo-Otp; chỉ để demo, không dữ liệu thật). SpeedSMS không có chế độ thử: gọi thật là gửi thật.
-  sms:
-    provider: ${SMS_PROVIDER:speedsms}
-    # true: vẫn gọi SpeedSMS nhưng in thêm mã OTP ra log (chỉ profile local/test, nơi khác app không khởi động).
-    log-code: ${SMS_LOG_CODE:false}
-    speedsms:
-      base-url: ${SPEEDSMS_BASE_URL:https://api.speedsms.vn/index.php}
-      access-token: ${SPEEDSMS_ACCESS_TOKEN:}
-      # 2 = đầu số ngẫu nhiên, 3 = brandname riêng (cần SPEEDSMS_SENDER), 4 = brandname mặc định Verify/Notify
-      sms-type: ${SPEEDSMS_SMS_TYPE:4}
-      sender: ${SPEEDSMS_SENDER:}
   mail:
     api-key: ${MAIL_API_KEY:}
     from: ${MAIL_FROM:no-reply@vingo.local}
@@ -151,3 +132,8 @@ springdoc:
     path: /v3/api-docs
   swagger-ui:
     path: /swagger-ui.html
+
+# Kết nối mạng nội bộ tới agent; secret production chỉ lấy từ môi trường.
+vingo.agent:
+  url: ${AGENT_URL:http://127.0.0.1:8090}
+  token-secret: ${AGENT_TOKEN_SECRET:}

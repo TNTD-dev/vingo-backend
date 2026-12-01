@@ -25,12 +25,12 @@ public class AdminAccountRepository {
                  ELSE 'ACTIVE' END
             """;
     private static final String ACCOUNTS = """
-            (SELECT id, email, phone, avatar_url, full_name, role, email_verified_at, phone_verified_at,
+            (SELECT id, email, phone, avatar_url, full_name, role, email_verified_at,
                     admin_locked, locked_until, deleted_at, created_at, password_hash,
                     (%s) AS status
              FROM user_account) a
             """.formatted(STATUS_EXPR);
-    private static final String COLUMNS = "id, email, phone, avatar_url, full_name, role, email_verified_at, phone_verified_at, admin_locked, locked_until, deleted_at, created_at, status, (password_hash IS NOT NULL) AS has_password";
+    private static final String COLUMNS = "id, email, phone, avatar_url, full_name, role, email_verified_at, admin_locked, locked_until, deleted_at, created_at, status, (password_hash IS NOT NULL) AS has_password";
 
     private final JdbcClient jdbc;
 
@@ -87,12 +87,12 @@ public class AdminAccountRepository {
                 .query(Long.class).single();
     }
 
-    /** Cập nhật vai trò và cờ khoá; khoá/mở quyền thì thu hồi mọi phiên và tăng auth_version. */
+    /** Cập nhật vai trò và cờ khoá; khoá/mở quyền thì thu hồi mọi phiên. */
     public void update(UUID id, String role, boolean locked, boolean resetLock, OffsetDateTime now) {
         jdbc.sql("""
                 UPDATE user_account SET role = CAST(:role AS user_role), admin_locked = :locked,
                     locked_until = CASE WHEN :resetLock THEN NULL ELSE locked_until END,
-                    auth_version = auth_version + 1, updated_at = :now WHERE id = :id
+                    updated_at = :now WHERE id = :id
                 """)
                 .param("id", id).param("role", role)
                 .param("locked", locked).param("resetLock", resetLock).param("now", now).update();
@@ -137,7 +137,6 @@ public class AdminAccountRepository {
                 .role(AdminAccount.RoleEnum.fromValue(rs.getString("role")))
                 .status(AdminAccount.StatusEnum.fromValue(rs.getString("status")))
                 .emailVerifiedAt(rs.getObject("email_verified_at", OffsetDateTime.class))
-                .phoneVerifiedAt(rs.getObject("phone_verified_at", OffsetDateTime.class))
                 .adminLocked(rs.getBoolean("admin_locked")).hasPassword(rs.getBoolean("has_password"))
                 .lockedUntil(rs.getObject("locked_until", OffsetDateTime.class))
                 .deletedAt(rs.getObject("deleted_at", OffsetDateTime.class))

@@ -14,9 +14,10 @@ logging:
 vingo:
   auth:
     secure-cookies: ${AUTH_SECURE_COOKIES:false}
-  jwt:
-    secret: ${JWT_SECRET:local-dev-secret-change-me-at-least-32-bytes}
   qr:
     secret: ${QR_SECRET:local-dev-qr-secret-change-me-at-least-32b}
 sentry:
   environment: local
+vingo.agent:
+  url: ${AGENT_URL:http://127.0.0.1:8090}
+  token-secret: ${AGENT_TOKEN_SECRET:}

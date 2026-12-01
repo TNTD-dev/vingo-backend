@@ -83,6 +83,10 @@ public class EventRepository {
     }
 
     public void selectLayout(UUID event, UUID layout) {
+        jdbc.sql("DELETE FROM sku WHERE event_id = :event AND seat_map_id <> :layout")
+                .param("event", event)
+                .param("layout", layout)
+                .update();
         jdbc.sql("DELETE FROM event_zone WHERE event_id = :event AND seat_map_id <> :layout")
                 .param("event", event)
                 .param("layout", layout)
@@ -93,12 +97,19 @@ public class EventRepository {
                 .update();
     }
 
+    public int countSkus(UUID event) {
+        return jdbc.sql("SELECT count(*) FROM sku WHERE event_id = :event")
+                .param("event", event)
+                .query(Integer.class)
+                .single();
+    }
+
     public List<ZonePriceChange> findZonePrices(UUID event) {
-        return jdbc.sql("SELECT zone_id, sku_id, display_name FROM event_zone WHERE event_id = :event ORDER BY zone_id")
+        return jdbc.sql("SELECT zone_id, ticket_type_id, display_name FROM event_zone WHERE event_id = :event ORDER BY zone_id")
                 .param("event", event)
                 .query((rs, row) -> new ZonePriceChange(
                         rs.getObject("zone_id", UUID.class),
-                        rs.getObject("sku_id", UUID.class),
+                        rs.getObject("ticket_type_id", UUID.class),
                         rs.getString("display_name")))
                 .list();
     }
@@ -146,7 +157,7 @@ public class EventRepository {
 
     private Optional<EventDetails.Header> findById(UUID eventId, boolean forUpdate) {
         return jdbc.sql("""
-                SELECT id, status::text AS status, title, description, category,
+                SELECT id, status::text AS status, visible, title, description, category,
                        home_team, away_team, league, round,
                        poster_mobile_url, poster_desktop_url,
                        max_tickets_per_order
@@ -157,6 +168,7 @@ public class EventRepository {
                 .query((rs, row) -> new EventDetails.Header(
                         rs.getObject("id", UUID.class),
                         rs.getString("status"),
+                        rs.getBoolean("visible"),
                         new CreateEvent(
                                 rs.getString("title"),
                                 rs.getString("description"),
@@ -226,15 +238,15 @@ public class EventRepository {
         var skus = jdbc.sql("""
                 SELECT s.id, s.name, s.color,
                        COALESCE(
-                           (SELECT sp.price FROM sku_price sp
-                            WHERE sp.sku_id = s.id AND sp.effective_from <= :now
+                           (SELECT sp.price FROM ticket_type_price sp
+                            WHERE sp.ticket_type_id = s.id AND sp.effective_from <= :now
                             ORDER BY sp.effective_from DESC LIMIT 1),
-                           (SELECT sp.price FROM sku_price sp
-                            WHERE sp.sku_id = s.id
+                           (SELECT sp.price FROM ticket_type_price sp
+                            WHERE sp.ticket_type_id = s.id
                             ORDER BY sp.effective_from ASC LIMIT 1),
                            0
                        ) AS current_price
-                FROM sku s
+                FROM ticket_type s
                 WHERE s.event_id = :id
                 ORDER BY current_price, s.name, s.id
                 """)
@@ -254,9 +266,9 @@ public class EventRepository {
         }
 
         var priceRows = jdbc.sql("""
-                SELECT sp.id, sp.sku_id, sp.price, sp.effective_from, sp.created_by, sp.reason, sp.created_at
-                FROM sku_price sp
-                JOIN sku s ON s.id = sp.sku_id
+                SELECT sp.id, sp.ticket_type_id AS sku_id, sp.price, sp.effective_from, sp.created_by, sp.reason, sp.created_at
+                FROM ticket_type_price sp
+                JOIN ticket_type s ON s.id = sp.ticket_type_id
                 WHERE s.event_id = :id
                 ORDER BY sp.effective_from DESC, sp.created_at DESC
                 """)
@@ -348,7 +360,7 @@ public class EventRepository {
             int fetchSize
     ) {
         var sql = new StringBuilder("""
-                SELECT id, title, category, status::text AS status,
+                SELECT id, title, category, status::text AS status, visible,
                        poster_mobile_url, poster_desktop_url,
                        created_at, updated_at
                 FROM event
@@ -390,6 +402,7 @@ public class EventRepository {
                             rs.getString("title"),
                             rs.getString("category"),
                             rs.getString("status"),
+                            rs.getBoolean("visible"),
                             readPoster(rs.getString("poster_mobile_url"), id, "poster_mobile_url"),
                             readPoster(rs.getString("poster_desktop_url"), id, "poster_desktop_url"),
                             rs.getObject("created_at", OffsetDateTime.class),

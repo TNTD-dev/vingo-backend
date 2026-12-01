@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 /**
- * Dựng khu A có 10 ghế, ghế 9–10 là ghế đôi, hạng VIP 500.000đ; khu GA có sức chứa mặc định 5,
+ * Dựng khu A có 10 ghế, hạng VIP 500.000đ; khu GA có sức chứa mặc định 5,
  * hạng GA 200.000đ. Mỗi lần gọi event() hoặc onSaleShowtime() tạo catalog mới vì DB không dọn giữa các test.
  */
 public class CatalogFixture {
@@ -80,31 +80,31 @@ public class CatalogFixture {
                 .param("maxTickets", spec.maxTicketsPerOrder()).query(UUID.class).single();
         UUID createdBy = buyer();
         UUID vipSkuId = jdbc.sql("""
-                        INSERT INTO sku (event_id, name, color)
+                        INSERT INTO ticket_type (event_id, name, color)
                         VALUES (:event, 'VIP', '#FF0000') RETURNING id
                         """)
                 .param("event", eventId).query(UUID.class).single();
         UUID gaSkuId = jdbc.sql("""
-                        INSERT INTO sku (event_id, name, color)
+                        INSERT INTO ticket_type (event_id, name, color)
                         VALUES (:event, 'GA', '#00FF00') RETURNING id
                         """)
                 .param("event", eventId).query(UUID.class).single();
         jdbc.sql("""
-                        INSERT INTO sku_price (sku_id, price, effective_from, created_by)
+                        INSERT INTO ticket_type_price (ticket_type_id, price, effective_from, created_by)
                         VALUES (:vipSku, :vipPrice, :now, :createdBy), (:gaSku, :gaPrice, :now, :createdBy)
                         """)
                 .param("vipSku", vipSkuId).param("vipPrice", VIP_PRICE)
                 .param("gaSku", gaSkuId).param("gaPrice", GA_PRICE)
                 .param("now", now().minusDays(30)).param("createdBy", createdBy).update();
         jdbc.sql("""
-                        INSERT INTO event_zone (event_id, seat_map_id, zone_id, sku_id)
+                        INSERT INTO event_zone (event_id, seat_map_id, zone_id, ticket_type_id)
                         VALUES (:event, :layout, :seatedZone, :vipSku), (:event, :layout, :standingZone, :gaSku)
                         """)
                 .param("event", eventId).param("layout", layoutId)
                 .param("seatedZone", seatedZoneId).param("vipSku", vipSkuId)
                 .param("standingZone", standingZoneId).param("gaSku", gaSkuId).update();
         if (splitZones) {
-            jdbc.sql("INSERT INTO event_zone (event_id, seat_map_id, zone_id, sku_id) VALUES (:e, :l, :z, :p)")
+            jdbc.sql("INSERT INTO event_zone (event_id, seat_map_id, zone_id, ticket_type_id) VALUES (:e, :l, :z, :p)")
                     .param("e", eventId).param("l", layoutId).param("z", secondZone).param("p", vipSkuId).update();
         }
         return new Event(eventId, venueId, layoutId, seatedZoneId, standingZoneId,
@@ -145,8 +145,8 @@ public class CatalogFixture {
 
     public UUID buyer() {
         return jdbc.sql("""
-                        INSERT INTO user_account (email, full_name, password_hash, role, email_verified_at, phone, phone_verified_at)
-                        VALUES (:email, 'Test buyer', 'x', 'BUYER', :now, :phone, :now) RETURNING id
+                        INSERT INTO user_account (email, full_name, password_hash, role, email_verified_at, phone)
+                        VALUES (:email, 'Test buyer', 'x', 'BUYER', :now, :phone) RETURNING id
                         """)
                 .param("phone", uniquePhone()).param("now", now())
                 .param("email", UUID.randomUUID() + "@test.vingo").query(UUID.class).single();

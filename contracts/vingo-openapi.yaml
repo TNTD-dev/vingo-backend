@@ -7,7 +7,9 @@ info:
 
     Quy ước chung
     - Base URL: /api/v1. JSON UTF-8.
-    - Auth: `Authorization: Bearer <access_token>` (JWT 15 phút). Refresh token xoay vòng qua /auth/refresh.
+    - Auth: `Authorization: Bearer <session_token>` hoặc cookie phiên HttpOnly. Khi ghi bằng cookie, gửi Origin của frontend. Hạn phiên mặc định là 7 ngày tính từ lúc đăng nhập.
+    - Đăng nhập thành công ghi nhận cookie thiết bị HttpOnly `__Host-vingo_device` (`vingo_device` khi chạy HTTP local), hạn 1 năm. Cookie này chỉ dùng cho cảnh báo thiết bị mới và được giữ khi đăng xuất.
+    - POST/PUT/PATCH/DELETE từ Origin khác frontend trả 403, kể cả khi chưa đăng nhập. Bearer không cần Origin.
     - Vai trò: BUYER, ADMIN. Endpoint /admin/* chỉ cho ADMIN.
     - Tiền là số nguyên VND. Thời gian ISO 8601 UTC.
     - Lỗi trả `application/problem+json` (RFC 9457) kèm trường `code`.
@@ -20,6 +22,8 @@ servers:
 tags:
   - name: Auth
   - name: Me
+  - name: Attendees
+  - name: Chat
   - name: Realtime
   - name: Search
   - name: Booking
@@ -31,14 +35,236 @@ tags:
   - name: Admin Reports
 security:
   - bearerAuth: []
+  - sessionCookie: []
 
 paths:
+  /chat/conversations:
+    post:
+      operationId: createChatConversation
+      tags: [Chat]
+      description: |
+        Tạo hội thoại theo role của phiên; trả {conversation_id, role}.
+        BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
+        Trả dữ liệu đã lọc từ agent, không lưu token phiên.
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+              example: { conversation_id: '019aaa00-0000-7000-8000-000000000001', role: BUYER }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /chat/conversations/{id}:
+    get:
+      operationId: getChatConversation
+      tags: [Chat]
+      description: |
+        Lấy lịch sử tin nhắn, block đã lọc và đề xuất PENDING của hội thoại thuộc user.
+        BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
+        Trả dữ liệu đã lọc từ agent, không lưu token phiên.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+              example: { messages: [], blocks: [], pending_actions: [] }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /chat/conversations/{id}/messages:
+    post:
+      operationId: sendChatMessage
+      tags: [Chat]
+      description: |
+        Gửi tin nhắn (tối đa 4000 ký tự), lựa chọn Ref và visible_action đang hiện; command_id nhận diện lượt gửi trùng.
+        BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
+        Stream nguyên sự kiện turn.started, progress, text.delta, text.reset, block, notice, turn.completed hoặc turn.failed; mỗi sự kiện có turn_id và seq. Lấy turn khi mất kết nối.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatMessageRequest' }
+      responses:
+        '200':
+          description: Thành công
+          content:
+            text/event-stream:
+              schema: { $ref: '#/components/schemas/ChatStream' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '413': { $ref: '#/components/responses/ImportTooLarge' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '409':
+          description: Turn đang chạy hoặc đề xuất không còn chờ xác nhận
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                busy:
+                  value: { status: 409, code: TURN_IN_PROGRESS, title: Turn đang chạy }
+                stale:
+                  value: { status: 409, code: ACTION_NOT_PENDING, title: Đề xuất đã thay đổi }
+  /chat/actions/{action_id}/confirm:
+    post:
+      operationId: confirmChatAction
+      tags: [Chat]
+      description: |
+        Xác nhận đúng version của đề xuất đã lưu bằng command_id; buyer dành cho form thanh toán, confirm_phrase dành cho thao tác cần gõ lại tên.
+        BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
+        Stream nguyên sự kiện turn.started, progress, text.delta, text.reset, block, notice, turn.completed hoặc turn.failed; mỗi sự kiện có turn_id và seq. Lấy turn khi mất kết nối.
+      parameters:
+        - name: action_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatConfirmRequest' }
+      responses:
+        '200':
+          description: Thành công
+          content:
+            text/event-stream:
+              schema: { $ref: '#/components/schemas/ChatStream' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '409':
+          description: Turn đang chạy hoặc đề xuất không còn chờ xác nhận
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                busy:
+                  value: { status: 409, code: TURN_IN_PROGRESS, title: Turn đang chạy }
+                stale:
+                  value: { status: 409, code: ACTION_NOT_PENDING, title: Đề xuất đã thay đổi }
+  /chat/actions/{action_id}/reject:
+    post:
+      operationId: rejectChatAction
+      tags: [Chat]
+      description: |
+        Từ chối đúng version của đề xuất đang chờ; command_id chống thực thi trùng tại agent; trả {state}.
+        BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
+        Trả dữ liệu đã lọc từ agent, không lưu token phiên.
+      parameters:
+        - name: action_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatRejectRequest' }
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+              example: { state: REJECTED }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '409':
+          description: ACTION_NOT_PENDING - đề xuất đã bị thay, đã xử lý hoặc sai version
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example: { status: 409, code: ACTION_NOT_PENDING, title: Đề xuất đã thay đổi }
+  /chat/uploads:
+    post:
+      operationId: uploadChatFile
+      tags: [Chat]
+      description: |
+        Tải đúng một SVG hoặc ảnh poster PNG/JPEG/WebP tối đa 10 MiB; trả {upload_id, kind, size}.
+        BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
+        Trả dữ liệu đã lọc từ agent, không lưu token phiên.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary, description: Một SVG hoặc ảnh poster tối đa 10 MiB }
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+              example: { upload_id: '019aaa00-0000-7000-8000-000000000002', kind: SVG, size: 1024 }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '415':
+          description: UNSUPPORTED_MEDIA_TYPE - chỉ nhận SVG, PNG, JPEG, WebP
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example: { status: 415, code: UNSUPPORTED_MEDIA_TYPE, title: Định dạng không hỗ trợ }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '413': { $ref: '#/components/responses/ImportTooLarge' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /chat/turns/{turn_id}:
+    get:
+      operationId: getChatTurn
+      tags: [Chat]
+      description: |
+        Lấy {state, text, blocks} cuối cùng của turn thuộc user để khôi phục khi mất SSE.
+        BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
+        Trả dữ liệu đã lọc từ agent, không lưu token phiên.
+      parameters:
+        - name: turn_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+              example: { state: COMPLETED, text: Xin chào, blocks: [] }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   # ------------------------------------------------------------------ Auth
   /auth/register:
     post:
       operationId: register
       tags: [Auth]
-      summary: Đăng ký, tạo user UNVERIFIED và gửi OTP
+      summary: Đăng ký, tạo user UNVERIFIED và gửi OTP email
+      description: Tạo tài khoản bằng email. Số điện thoại được lưu làm thông tin liên hệ và có thể dùng chung.
       security: []
       requestBody:
         required: true
@@ -53,15 +279,17 @@ paths:
               schema: { $ref: '#/components/schemas/OtpSession' }
         '400': { $ref: '#/components/responses/ValidationError' }
         '409':
-          description: Email hoặc SĐT đã tồn tại (code EMAIL_TAKEN, PHONE_TAKEN)
+          description: Email đã tồn tại (EMAIL_TAKEN)
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+              example: { title: Email đã tồn tại, status: 409, code: EMAIL_TAKEN }
   /auth/otp/verify:
     post:
       operationId: verifyOtp
       tags: [Auth]
-      summary: Xác thực OTP, kích hoạt tài khoản và cấp token
+      summary: Xác thực OTP, kích hoạt tài khoản và mở phiên
+      description: Đặt cookie phiên HttpOnly sau khi xác minh email.
       security: []
       requestBody:
         required: true
@@ -75,10 +303,13 @@ paths:
                 otp: { type: string, pattern: '^[0-9]{6}$' }
       responses:
         '200':
-          description: Thành công
+          description: Thành công, trả cookie phiên HttpOnly
+          headers:
+            Set-Cookie: { schema: { type: string } }
+            Cache-Control: { schema: { type: string, const: no-store } }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/TokenPair' }
+              schema: { $ref: '#/components/schemas/LoginResult' }
         '400':
           description: OTP sai hoặc hết hạn (OTP_INVALID, OTP_EXPIRED, OTP_TOO_MANY_ATTEMPTS)
           content:
@@ -123,13 +354,9 @@ paths:
     post:
       operationId: login
       tags: [Auth]
-      summary: Đăng nhập bằng email/SĐT và mật khẩu
+      summary: Đăng nhập bằng email và mật khẩu
       description: |
-        Identifier chứa @ được tra theo email như hiện tại. Nếu không, chuẩn hoá số di động Việt Nam
-        sang E.164 và chỉ tra tài khoản có số điện thoại đã xác minh. Chấp nhận 09..., 84... và +84...
-        sau khi bỏ khoảng trắng, dấu chấm và gạch ngang. Tài khoản chưa xác minh SĐT dùng email để đăng nhập.
-        Số không hợp lệ, chưa xác minh hoặc sai mật khẩu đều trả 401 INVALID_CREDENTIALS,
-        không tiết lộ tài khoản có tồn tại hay không; ví dụ {"status":401,"code":"INVALID_CREDENTIALS"}.
+        Tra tài khoản theo email, không phân biệt hoa thường. Định danh không phải email hoặc sai mật khẩu đều trả 401 INVALID_CREDENTIALS.
       security: []
       requestBody:
         required: true
@@ -139,20 +366,27 @@ paths:
               type: object
               required: [identifier, password]
               properties:
-                identifier: { type: string, description: Email hoặc số điện thoại }
+                identifier: { type: string, description: Email đăng nhập }
                 password: { type: string, format: password }
-                device: { type: string, description: Tên thiết bị để quản lý phiên }
       responses:
         '200':
-          description: Thành công
+          description: Thành công, trả cookie phiên HttpOnly
+          headers:
+            Set-Cookie: { schema: { type: string } }
+            Cache-Control: { schema: { type: string, const: no-store } }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/TokenPair' }
+              schema: { $ref: '#/components/schemas/LoginResult' }
         '401':
           description: Sai thông tin (INVALID_CREDENTIALS)
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+              example:
+                title: Sai thông tin đăng nhập
+                status: 401
+                code: INVALID_CREDENTIALS
+                detail: Email hoặc mật khẩu không đúng
         '423':
           description: Tài khoản bị khoá tạm vì sai nhiều lần (ACCOUNT_LOCKED)
           content:
@@ -175,10 +409,13 @@ paths:
                 id_token: { type: string }
       responses:
         '200':
-          description: Thành công
+          description: Thành công, trả cookie phiên HttpOnly
+          headers:
+            Set-Cookie: { schema: { type: string } }
+            Cache-Control: { schema: { type: string, const: no-store } }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/TokenPair' }
+              schema: { $ref: '#/components/schemas/LoginResult' }
         '401': { $ref: '#/components/responses/Unauthorized' }
     get:
       operationId: startGoogleLogin
@@ -208,57 +445,17 @@ paths:
       operationId: completeGoogleLogin
       tags: [Auth]
       summary: Nhận callback từ Google
-      description: Spring Security xử lý callback. Thành công đặt cookie refresh HttpOnly và chuyển về web với google_login=created hoặc google_login=success. Thất bại chuyển về web với google_login=failed hoặc google_login=email_taken.
+      description: Spring Security xử lý callback. Thành công đặt cookie phiên HttpOnly và chuyển về web với google_login=created hoặc google_login=success. Thất bại chuyển về web với google_login=failed hoặc google_login=email_taken.
       security: []
       responses:
         '302': { description: Chuyển hướng về web }
         '404': { $ref: '#/components/responses/GoogleLoginDisabled' }
-  /auth/refresh:
-    post:
-      operationId: refreshToken
-      tags: [Auth]
-      summary: Cấp access token và xoay vòng refresh token
-      description: Trình duyệt gửi cookie refresh và Origin của web. Client khác có thể gửi refresh_token trong JSON. Với cookie, refresh token mới chỉ được gửi qua Set-Cookie.
-      security: []
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [refresh_token]
-              properties:
-                refresh_token: { type: string }
-      responses:
-        '200':
-          description: Thành công
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/RefreshResult' }
-        '400':
-          description: Body JSON thiếu refresh_token
-          content:
-            application/problem+json:
-              schema: { $ref: '#/components/schemas/Problem' }
-              example: { title: Dữ liệu không hợp lệ, status: 400, code: VALIDATION_ERROR, detail: Có trường không hợp lệ }
-        '401':
-          description: Thiếu refresh token hoặc refresh token không hợp lệ
-          content:
-            application/problem+json:
-              schema: { $ref: '#/components/schemas/Problem' }
-              example: { title: Chưa đăng nhập, status: 401, code: UNAUTHORIZED, detail: Refresh token không hợp lệ hoặc đã hết hạn }
-        '403':
-          description: Origin gửi cookie refresh không được phép
-          content:
-            application/problem+json:
-              schema: { $ref: '#/components/schemas/Problem' }
-              example: { title: Không có quyền, status: 403, code: FORBIDDEN, detail: Origin không được phép làm mới phiên }
   /auth/logout:
     post:
       operationId: logout
       tags: [Auth]
       summary: Đăng xuất phiên hiện tại hoặc tất cả thiết bị
-      description: Thu hồi refresh token của phiên trong access token, hoặc tất cả phiên của user. Xoá cookie refresh trên trình duyệt.
+      description: Thu hồi phiên hiện tại hoặc mọi phiên của mình và xoá cookie.
       requestBody:
         content:
           application/json:
@@ -269,11 +466,11 @@ paths:
       responses:
         '204': { description: Đã thu hồi phiên }
         '401':
-          description: Thiếu hoặc sai bearer access token
+          description: Thiếu phiên hoặc phiên không hợp lệ
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
-              example: { title: Chưa đăng nhập, status: 401, code: UNAUTHORIZED, detail: Thiếu hoặc sai access token }
+              example: { title: Chưa đăng nhập, status: 401, code: UNAUTHORIZED, detail: Thiếu phiên hoặc phiên không hợp lệ }
   /auth/password/forgot:
     post:
       operationId: forgotPassword
@@ -332,6 +529,7 @@ paths:
       operationId: updateMe
       tags: [Me]
       summary: Sửa tên, số điện thoại hoặc đổi mật khẩu
+      description: Cập nhật hồ sơ của tài khoản hiện tại. Số điện thoại liên hệ có thể trùng với tài khoản khác. Đổi mật khẩu thay token trong cookie hiện tại, giữ nguyên hạn phiên ban đầu và thu hồi các phiên khác.
       requestBody:
         required: true
         content:
@@ -362,105 +560,104 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
               example: { title: Trạng thái không hợp lệ, status: 409, code: ACTION_STATE_INVALID, detail: Không thể xóa ADMIN hoạt động cuối cùng. }
-  /me/phone/otp:
-    post:
-      operationId: requestPhoneOtp
-      tags: [Me]
-      summary: Gửi SMS OTP xác minh số điện thoại của tài khoản hiện tại
-      description: |
-        Yêu cầu đăng nhập (BUYER hoặc ADMIN). Bỏ khoảng trắng, dấu chấm, gạch ngang rồi kiểm
-        regex ^(\+84|84|0)(3|5|7|8|9)[0-9]{8}$; lưu số dạng E.164 (+84 và 9 số cuối).
-        Số đã được người khác xác minh trả 409 PHONE_TAKEN; số mới chỉ được khai báo vẫn dùng được.
-        Mỗi user cách nhau ít nhất 60 giây giữa hai lần gửi, tối đa 5 tin/24 giờ/user,
-        5 tin/24 giờ/số điện thoại và 20 tin/24 giờ/IP. Vượt giới hạn trả 429 RATE_LIMITED
-        kèm Retry-After (giây còn lại). Gửi lại làm mới cùng phiên PHONE chưa consume,
-        đặt lại attempts và hạn dùng, mã cũ không còn hiệu lực. Không đổi số đã xác minh của user trước khi OTP đúng.
-        Nhà cung cấp SMS lỗi trả 503 SERVICE_UNAVAILABLE; lần gửi vẫn tính vào giới hạn.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/PhoneOtpRequest' }
+  /me/attendees:
+    get:
+      operationId: listAttendees
+      tags: [Attendees]
+      description: Liệt kê hồ sơ người đi xem của tài khoản đang đăng nhập, từ cũ đến mới.
       responses:
         '200':
-          description: Đã tạo hoặc làm mới phiên PHONE và gửi SMS OTP
+          description: Tối đa 20 hồ sơ của mình.
           headers:
-            X-Demo-Otp:
-              required: false
-              description: |
-                Chỉ có khi backend chạy SMS_PROVIDER=demo (môi trường demo/thực tập, không dữ liệu thật);
-                chế độ thường không bao giờ trả header này.
-              schema: { type: string, pattern: '^[0-9]{6}$' }
+            Cache-Control: { schema: { type: string, const: no-store } }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/OtpSession' }
-              example: { otp_session_id: '0197f100-0000-7000-8000-000000000001', expires_at: '2026-11-18T10:05:00Z', channel: SMS }
-        '400':
-          description: VALIDATION_ERROR - số di động Việt Nam không hợp lệ
-          content:
-            application/problem+json:
-              schema: { $ref: '#/components/schemas/Problem' }
-              example: { title: Dữ liệu không hợp lệ, status: 400, code: VALIDATION_ERROR, detail: Số điện thoại Việt Nam không hợp lệ. }
+              schema: { type: array, items: { $ref: '#/components/schemas/AttendeeProfile' } }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '409':
-          description: PHONE_TAKEN - số đã được người khác xác minh
-          content:
-            application/problem+json:
-              schema: { $ref: '#/components/schemas/Problem' }
-              example: { title: Số điện thoại đã tồn tại, status: 409, code: PHONE_TAKEN }
-        '429':
-          description: RATE_LIMITED - chưa hết cooldown hoặc vượt giới hạn gửi SMS
-          headers:
-            Retry-After: { schema: { type: integer }, example: 60 }
-          content:
-            application/problem+json:
-              schema: { $ref: '#/components/schemas/Problem' }
-              example: { title: Gọi quá nhanh, status: 429, code: RATE_LIMITED }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
-  /me/phone/verify:
     post:
-      operationId: verifyPhoneOtp
+      operationId: createAttendee
+      tags: [Attendees]
+      description: Lưu hồ sơ người đi xem vào sổ của mình để điền sẵn thông tin người nhận vé.
+      requestBody: { $ref: '#/components/requestBodies/AttendeeDetails' }
+      responses:
+        '201':
+          description: Đã tạo hồ sơ.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AttendeeProfile' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: Tài khoản đã có 20 hồ sơ.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example: { status: 409, code: ACTION_STATE_INVALID, detail: Mỗi tài khoản được lưu tối đa 20 hồ sơ người đi xem. }
+  /me/attendees/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getAttendee
+      tags: [Attendees]
+      description: Đọc một hồ sơ của mình. Trả 404 khi hồ sơ không tồn tại hoặc thuộc tài khoản khác.
+      responses:
+        '200': { $ref: '#/components/responses/Attendee' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      operationId: replaceAttendee
+      tags: [Attendees]
+      description: Thay toàn bộ thông tin hồ sơ của mình. Bỏ qua email hoặc phone sẽ xoá giá trị cũ.
+      requestBody: { $ref: '#/components/requestBodies/AttendeeDetails' }
+      responses:
+        '200': { $ref: '#/components/responses/Attendee' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteAttendee
+      tags: [Attendees]
+      description: Xoá vĩnh viễn một hồ sơ người đi xem khỏi sổ của mình.
+      responses:
+        '204':
+          description: Đã xoá hồ sơ.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /me/sessions:
+    get:
+      operationId: listSessions
       tags: [Me]
-      summary: Xác minh SMS OTP và cập nhật số điện thoại E.164
-      description: |
-        Chỉ xác minh phiên PHONE thuộc đúng user đang đăng nhập. Phiên không tồn tại, của người khác,
-        sai purpose, đã consume hoặc sai mã trả OTP_INVALID; mã sai tăng attempts.
-        Phiên hết hạn trả OTP_EXPIRED; đã đủ maxAttempts trả OTP_TOO_MANY_ATTEMPTS.
-        Mã đúng consume phiên, cập nhật phone và thời điểm xác minh trong cùng transaction,
-        trả User với phone_verified=true. Nếu người khác vừa xác minh cùng số, trả 409 PHONE_TAKEN.
-        UUID hoặc mã không đúng 6 chữ số trả 400 VALIDATION_ERROR. Không tiết lộ phiên của người khác.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/PhoneVerifyRequest' }
+      description: Liệt kê các phiên còn hiệu lực của mình, theo lần hoạt động gần nhất.
       responses:
         '200':
-          description: Số điện thoại đã được xác minh
+          description: Các thiết bị đang đăng nhập
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/User' }
-        '400':
-          description: OTP_INVALID, OTP_EXPIRED, OTP_TOO_MANY_ATTEMPTS hoặc VALIDATION_ERROR
-          content:
-            application/problem+json:
-              schema: { $ref: '#/components/schemas/Problem' }
-              examples:
-                invalid:
-                  value: { title: OTP không đúng, status: 400, code: OTP_INVALID }
-                expired:
-                  value: { title: OTP đã hết hạn, status: 400, code: OTP_EXPIRED }
-                attempts:
-                  value: { title: Nhập sai OTP quá số lần, status: 400, code: OTP_TOO_MANY_ATTEMPTS }
-                validation:
-                  value: { title: Dữ liệu không hợp lệ, status: 400, code: VALIDATION_ERROR }
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/SessionInfo' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '409':
-          description: PHONE_TAKEN - người khác đã xác minh số này
-          content:
-            application/problem+json:
-              schema: { $ref: '#/components/schemas/Problem' }
-              example: { title: Số điện thoại đã tồn tại, status: 409, code: PHONE_TAKEN }
+  /me/sessions/{session_id}:
+    delete:
+      operationId: deleteSession
+      tags: [Me]
+      description: Thu hồi một phiên của mình. Xóa cookie khi thu hồi phiên hiện tại.
+      parameters:
+        - { name: session_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Đã thu hồi phiên }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /me/stream:
     get:
       operationId: streamMyEvents
@@ -469,8 +666,7 @@ paths:
       description: |
         Sự kiện: order.held, order.paid, order.expired, order.needs_review, payment.failed,
         ticket.issued. Chỉ nhận sự kiện của chính người dùng đang đăng nhập.
-        Gửi header Authorization: Bearer <access_token>; trên trình duyệt dùng fetch vì EventSource
-        không gửi được header Authorization. Không đưa token lên query string.
+        Trình duyệt dùng cookie phiên, client khác có thể gửi Bearer. Không đưa token lên query string.
         Nối lại kèm header Last-Event-ID để phát lại sự kiện trong cửa sổ 5 phút, có độ lùi 10 giây:
         sự kiện có thể trùng, client tự khử trùng theo id; không phát lại chính id đã gửi trong header.
         Last-Event-ID hỏng, không phải UUID, không tồn tại, của người khác hoặc quá 5 phút
@@ -478,7 +674,7 @@ paths:
         Không gửi Last-Event-ID thì không phát lại (sự kiện commit sát lúc kết nối vẫn có thể tới);
         client mở stream trước rồi mới tải trạng thái hiện tại bằng REST.
         Server gửi SSE comment ping khoảng mỗi 20 giây để giữ kết nối.
-        Stream đóng khi token hết hạn hoặc khi mở quá 5 kết nối cùng user (đóng kết nối cũ nhất);
+        Stream đóng sau tối đa 15 phút, khi phiên hết hạn hoặc khi mở quá 5 kết nối cùng user (đóng kết nối cũ nhất);
         client nối lại, dùng token mới nếu token đã hết hạn.
       parameters:
         - name: Last-Event-ID
@@ -649,6 +845,46 @@ paths:
               schema: { $ref: '#/components/schemas/SeatMap' }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
+  /showtimes/{showtime_id}/seat-suggestions:
+    get:
+      operationId: suggestSeats
+      tags: [Search]
+      summary: Gợi ý một nhóm ghế trống trong khu ngồi
+      description: |
+        Gọi khi người mua muốn chọn một nhóm ghế trong cùng khu. Ưu tiên ghế cùng hàng có số liên tiếp.
+        Trong mỗi khu, hàng có số nhỏ nhất nằm sát sân. FRONT ưu tiên hàng gần sân, BACK ưu tiên hàng xa sân,
+        MIDDLE ưu tiên hàng gần giữa khu; nếu cách giữa khu bằng nhau thì chọn hàng gần sân trước.
+        Nếu phải tách, ưu tiên ít hàng nhất rồi tổng khoảng số ghế trong từng hàng hẹp nhất.
+        Khi hai nhóm ngang nhau theo các tiêu chí này, ưu tiên hàng theo position.
+        Vị trí chỉ xếp hạng hàng trong khu đã chọn. Muốn chọn khu gần sân khấu hơn, hãy đổi zone_id.
+        Nếu còn ít hơn `quantity` ghế trống, trả `seats: []`. Ghế HELD quá hạn được tính là trống.
+        Gợi ý phản ánh tồn kho tại `observed_at`. Muốn giữ các ghế này, hãy gọi `holdSeats`.
+
+        Gợi ý cho agent: gọi `getAvailability` trước để chọn khu SEATED còn chỗ.
+        “gần sân khấu/hàng đầu” → FRONT, “phía sau/xa” → BACK, “giữa” → MIDDLE.
+
+        Ví dụ lỗi 400 khi chọn khu STANDING:
+        ```json
+        { "status": 400, "code": "VALIDATION_ERROR", "detail": "Khu đứng không chọn ghế" }
+        ```
+        Giá trị position ngoài FRONT, MIDDLE, BACK trả 400 VALIDATION_ERROR.
+        Suất không tồn tại, không hiển thị hoặc khu ngoài sơ đồ trả 404 NOT_FOUND.
+        Gọi quá nhanh trả 429 RATE_LIMITED kèm header `Retry-After`.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ShowtimeId'
+        - { name: zone_id, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: quantity, in: query, required: true, schema: { type: integer, minimum: 1, maximum: 10 } }
+        - { name: position, in: query, required: false, schema: { type: string, enum: [FRONT, MIDDLE, BACK], default: FRONT } }
+      responses:
+        '200':
+          description: Nhóm ghế gợi ý và số ghế còn trống trong khu
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SeatSuggestion' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /showtimes/{showtime_id}/seatmap.svg:
     get:
       operationId: getSeatmapSvg
@@ -684,7 +920,7 @@ paths:
       summary: Số chỗ còn theo khu và hạng vé
       description: |
         Gọi khi cần biết suất còn chỗ không và khu/hạng nào còn bao nhiêu chỗ, trước khi chọn ghế hoặc tạo hold. Nhẹ hơn `getSeatmap`.
-        Trả `sold_out` và danh sách khu kèm hạng vé. Suất không tồn tại trả 404.
+        Trả `sold_out` và danh sách khu kèm loại khu và hạng vé. Với khu SEATED, chọn ghế qua `getSeatmap` hoặc `suggestSeats`. Với khu STANDING, giữ chỗ bằng `zone_id` + `quantity`. Suất không tồn tại trả 404.
 
         Ví dụ lỗi 404:
         ```json
@@ -711,11 +947,15 @@ paths:
                     type: array
                     items:
                       type: object
+                      required: [kind]
                       properties:
                         zone_id: { type: string, format: uuid }
+                        kind: { $ref: '#/components/schemas/ZoneKind' }
                         code: { type: string, description: Mã khu để liên kết với SVG. }
                         name: { type: string, description: Tên khu hiển thị theo sự kiện. }
+                        sku_id: { type: [string, 'null'], format: uuid, description: 'ID lựa chọn bán (sku) của khu đối với khu đứng; null đối với khu ngồi (sku nằm trên từng ghế).' }
                         tier: { $ref: '#/components/schemas/PriceTier' }
+                        ticket_type: { $ref: '#/components/schemas/TicketType' }
                         seats_left: { type: integer }
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
@@ -727,12 +967,11 @@ paths:
       tags: [Booking]
       summary: Giữ ghế 10 phút và tạo đơn PENDING (tất cả hoặc không)
       description: |
-        Khu ngồi gửi seat_ids (ghế đôi tự giữ kèm ghế cặp). Khu đứng gửi zone_id + quantity.
-        BUYER phải có số điện thoại đã xác minh, nếu không trả 422 PHONE_VERIFICATION_REQUIRED
-        trước khi ghi idempotency key hoặc tạo đơn. ADMIN được miễn điều kiện xác minh số điện thoại.
+        Khu ngồi gửi seat_ids. Khu đứng gửi zone_id + quantity.
+        Phiên yêu cầu tài khoản đã xác minh email.
         Đơn PENDING cũ đã quá hạn của khách cho suất này sẽ được đóng trước.
         Nếu khách đã có đơn PENDING còn hạn cho suất này → 409 ORDER_STATE_INVALID; muốn đổi ghế thì huỷ rồi giữ lại.
-        Vượt max_tickets_per_order của sự kiện (tính cả ghế cặp) → 422 MAX_TICKETS_EXCEEDED.
+        Vượt max_tickets_per_order của sự kiện → 422 MAX_TICKETS_EXCEEDED.
         Suất không tồn tại hoặc DRAFT → 404 NOT_FOUND.
       parameters:
         - $ref: '#/components/parameters/ShowtimeId'
@@ -749,6 +988,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Order' }
         '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: |
@@ -776,13 +1016,11 @@ paths:
                     code: NOT_ENOUGH_STOCK
                     seats_left: 2
         '422':
-          description: MAX_TICKETS_EXCEEDED hoặc PHONE_VERIFICATION_REQUIRED (BUYER chưa xác minh số điện thoại)
+          description: Vượt số vé tối đa mỗi đơn (MAX_TICKETS_EXCEEDED)
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
-              examples:
-                phoneVerificationRequired:
-                  value: { title: Chưa xác minh số điện thoại để giữ ghế, status: 422, code: PHONE_VERIFICATION_REQUIRED }
+              example: { title: Vượt số vé tối đa mỗi đơn, status: 422, code: MAX_TICKETS_EXCEEDED }
         '429': { $ref: '#/components/responses/RateLimited' }
   /orders:
     get:
@@ -1204,7 +1442,7 @@ paths:
         locked=false chỉ mở tài khoản đã ACTIVE trước khi bị khóa, không xác minh tài khoản UNVERIFIED.
         Đổi quyền chỉ áp dụng tài khoản ACTIVE hoặc LOCKED. Không tự hạ quyền/tự khóa và không làm mất ADMIN ACTIVE cuối cùng.
         Tài khoản DELETED không được sửa. Cấp ADMIN yêu cầu tài khoản đã có mật khẩu vì Google login chỉ hỗ trợ BUYER.
-        Khi có thay đổi, vô hiệu JWT cũ, thu hồi refresh sessions và ghi audit trong cùng transaction; người dùng đăng nhập lại.
+        Khi có thay đổi, thu hồi mọi phiên và ghi audit trong cùng transaction; người dùng đăng nhập lại.
         Gọi lại cùng trạng thái không tạo thêm thay đổi/audit. Không hỗ trợ xóa user hay sửa thông tin cá nhân qua API này.
         Lỗi: 400 VALIDATION_ERROR khi body/ràng buộc trạng thái không hợp lệ; 403 FORBIDDEN khi tự hạ quyền/tự khóa;
         404 NOT_FOUND; 409 ACTION_STATE_INVALID khi ảnh hưởng ADMIN cuối cùng; 401 UNAUTHORIZED.
@@ -1954,9 +2192,9 @@ paths:
     put:
       operationId: putPriceTiers
       tags: [Admin Catalog]
-      summary: Đặt toàn bộ hạng giá của sự kiện
+      summary: Đặt toàn bộ hạng vé (ticket_type) của sự kiện
       description: >
-        Admin đặt toàn bộ danh sách hạng giá.
+        Admin đặt toàn bộ danh sách hạng vé (ticket_type).
         Event phải là DRAFT hoặc PUBLISHED, không có đơn
         và không có suất đã công bố (SCHEDULED) đã tới giờ mở bán.
         Suất DRAFT chưa bán được nên không khóa, kể cả khi đã qua sale_opens_at.
@@ -1980,9 +2218,9 @@ paths:
                 $ref: '#/components/schemas/PriceTierInput'
       responses:
         '200':
-          description: Đã lưu danh sách hạng giá.
+          description: Đã lưu danh sách hạng vé (ticket_type).
         '400':
-          description: Dữ liệu hạng giá hoặc tham chiếu không hợp lệ.
+          description: Dữ liệu hạng vé hoặc tham chiếu không hợp lệ.
           content:
             application/problem+json:
               schema:
@@ -2013,9 +2251,9 @@ paths:
     post:
       operationId: addSkuPrice
       tags: [Admin Catalog]
-      summary: Đổi giá hoặc hẹn giờ đổi giá cho hạng vé (chỉ INSERT sku_price)
+      summary: Đổi giá hoặc hẹn giờ đổi giá cho hạng vé (chỉ INSERT ticket_type_price)
       description: >
-        Thêm phiên bản giá mới cho hạng vé (SKU). Cho phép cả sau khi mở bán;
+        Thêm phiên bản giá mới cho hạng vé (ticket_type). Cho phép cả sau khi mở bán;
         event đã huỷ trả 409 EVENT_LOCKED. effective_from mặc định là now();
         đặt ở tương lai để hẹn giờ đổi giá. Giá chốt theo thời điểm giữ chỗ.
       parameters:
@@ -2028,7 +2266,7 @@ paths:
             schema: { $ref: '#/components/schemas/SkuPriceInput' }
       responses:
         '201':
-          description: Đã thêm phiên bản giá.
+          description: Đã thêm phiên bản giá của hạng vé.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SkuPrice' }
@@ -2045,16 +2283,18 @@ paths:
     put:
       operationId: putZonePrices
       tags: [Admin Catalog]
-      summary: Gán hạng vé cho từng khu (mỗi khu một hạng)
+      summary: Gán hạng vé (ticket_type) cho từng khu và sinh lựa chọn bán (sku)
       description: >
-        Admin thay toàn bộ danh sách gán hạng giá cho khu.
+        Admin thay toàn bộ danh sách gán hạng vé (ticket_type) cho khu và sinh
+        các lựa chọn bán (sku: 1 SKU cho mỗi cặp ghế + hạng ở khu ngồi, 1 SKU cho
+        mỗi cặp khu + hạng ở khu đứng) trong cùng giao dịch. Gửi lại cùng cấu hình
+        cho ra cùng tập SKU.
         Áp dụng cùng quy tắc khóa như PUT price-tiers:
         event DRAFT hoặc PUBLISHED, chưa có đơn và không có
         suất đã công bố (SCHEDULED) đã tới giờ mở bán.
         Mỗi zone_id chỉ xuất hiện một lần.
-        Khu phải thuộc layout đã chọn của sự kiện. Sự kiện cũ chưa có layout chung
-        dùng các layout của những suất chưa hủy.
-        Hạng giá phải thuộc đúng sự kiện.
+        Khu phải thuộc layout đã chọn của sự kiện.
+        Hạng vé (ticket_type_id / price_tier_id) phải thuộc đúng sự kiện.
         Cho phép cấu hình chưa đủ khu trước bước công bố.
         Toàn bộ thay đổi trong cùng transaction; lỗi thì rollback.
         Search làm mới cache sau commit.
@@ -2068,7 +2308,11 @@ paths:
               items:
                 $ref: '#/components/schemas/ZonePriceInput'
       responses:
-        '200': { description: OK }
+        '200':
+          description: Đã lưu cấu hình khu và sinh SKU; trả về thông tin xem trước số SKU.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ZoneSkuPreview' }
         '400':
           description: Dữ liệu khu hoặc tham chiếu hạng giá không hợp lệ.
           content:
@@ -2097,6 +2341,35 @@ paths:
                 status: 409
                 code: EVENT_LOCKED
                 detail: Sự kiện đã bắt đầu bán, có đơn hoặc không còn cho chỉnh sửa.
+  /admin/events/{event_id}/zone-prices/preview:
+    post:
+      operationId: previewZonePrices
+      tags: [Admin Catalog]
+      summary: Xem trước số lựa chọn bán (sku) sẽ được tạo khi gán hạng vé cho khu
+      description: >
+        Tính trước tổng số SKU (ghế ngồi và khu đứng) và chi tiết theo từng khu
+        khi áp dụng cấu hình gán hạng vé (ticket_type) cho khu mà không ghi vào DB.
+        Kiểm tra khu thuộc sơ đồ đã chọn của sự kiện và hạng vé thuộc đúng sự kiện.
+        Ví dụ: khu A có 10 ghế VIP và khu B có 15 ghế Standard → trả tổng 25 SKU.
+      parameters: [ { $ref: '#/components/parameters/EventId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/ZonePriceInput'
+      responses:
+        '200':
+          description: Kết quả xem trước số SKU được tạo.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ZoneSkuPreview' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /admin/events/{event_id}/publish:
     post:
       operationId: publishEvent
@@ -2144,6 +2417,40 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+  /admin/events/{event_id}/visibility:
+    put:
+      operationId: updateEventVisibility
+      tags: [Admin Catalog]
+      x-required-role: ADMIN
+      summary: Ẩn hoặc hiển thị lại sự kiện đã công bố
+      description: >
+        Đổi trạng thái hiển thị công khai (visible) của sự kiện đang PUBLISHED.
+        Chỉ áp dụng cho sự kiện PUBLISHED; DRAFT hoặc CANCELLED trả 409 EVENT_LOCKED.
+        Khi visible = false, sự kiện bị ẩn khỏi tìm kiếm công khai, truy cập trực tiếp bằng ID trả 404 NOT_FOUND
+        và yêu cầu giữ chỗ mới bị từ chối với 409 SHOWTIME_NOT_ON_SALE (các đơn đang giữ và vé đã phát giữ nguyên).
+        Gửi cùng giá trị visible hiện tại là idempotent: trả 200 với trạng thái hiện tại, không ghi thêm dòng audit_log.
+      parameters: [ { $ref: '#/components/parameters/EventId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EventVisibilityInput' }
+      responses:
+        '200':
+          description: Trạng thái hiển thị hiện tại của sự kiện.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventDetail' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: EVENT_LOCKED (sự kiện chưa công bố hoặc đã hủy)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example: { title: Sự kiện đã khóa, status: 409, code: EVENT_LOCKED, detail: Chỉ có thể ẩn hoặc hiển thị lại sự kiện đã công bố. }
   /admin/events/{event_id}/showtimes:
     post:
       operationId: createShowtime
@@ -2254,7 +2561,7 @@ paths:
         ADMIN thay đổi ghế theo suất, nguyên tử toàn bộ danh sách; hỗ trợ suất DRAFT.
         AVAILABLE hoặc HELD có held_until < giờ hiện tại được khóa; HELD còn hạn và SOLD trả SEAT_TAKEN.
         Mở khóa chỉ chấp nhận BLOCKED hoặc AVAILABLE. Gửi lại trạng thái đích thành công, không ghi thêm lịch sử.
-        Không tự thêm ghế cặp. Ghế ngoài sơ đồ, danh sách rỗng/trùng/null trả VALIDATION_ERROR.
+        Ghế ngoài sơ đồ, danh sách rỗng/trùng/null trả VALIDATION_ERROR.
         Event CANCELLED trả EVENT_LOCKED; suất CANCELLED hoặc đã kết thúc trả SHOWTIME_LOCKED.
         Lý do khóa được lưu; dữ liệu và sự kiện làm mới cache cùng transaction.
       parameters: [ { $ref: '#/components/parameters/ShowtimeId' } ]
@@ -2297,7 +2604,7 @@ paths:
         ADMIN thay đổi ghế theo suất, nguyên tử toàn bộ danh sách; hỗ trợ suất DRAFT.
         AVAILABLE hoặc HELD có held_until < giờ hiện tại được khóa; HELD còn hạn và SOLD trả SEAT_TAKEN.
         Mở khóa chỉ chấp nhận BLOCKED hoặc AVAILABLE. Gửi lại trạng thái đích thành công, không ghi thêm lịch sử.
-        Không tự thêm ghế cặp. Ghế ngoài sơ đồ, danh sách rỗng/trùng/null trả VALIDATION_ERROR.
+        Ghế ngoài sơ đồ, danh sách rỗng/trùng/null trả VALIDATION_ERROR.
         Event CANCELLED trả EVENT_LOCKED; suất CANCELLED hoặc đã kết thúc trả SHOWTIME_LOCKED.
         Lý do khóa được lưu; dữ liệu và sự kiện làm mới cache cùng transaction.
       parameters: [ { $ref: '#/components/parameters/ShowtimeId' } ]
@@ -2752,7 +3059,12 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
+      bearerFormat: opaque
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-vingo_session
+      description: Dùng vingo_session khi chạy HTTP local.
 
   parameters:
     EventId: { name: event_id, in: path, required: true, schema: { type: string, format: uuid } }
@@ -2770,6 +3082,11 @@ components:
       schema: { type: string, format: uuid }
 
   requestBodies:
+    AttendeeDetails:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AttendeeRequest' }
     Reason:
       required: true
       content:
@@ -2781,6 +3098,13 @@ components:
               reason: { type: string, minLength: 3 }
 
   responses:
+    Attendee:
+      description: Hồ sơ người đi xem.
+      headers:
+        Cache-Control: { schema: { type: string, const: no-store } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AttendeeProfile' }
     ServiceUnavailable:
       description: Dịch vụ ngoài không khả dụng (SERVICE_UNAVAILABLE).
       content:
@@ -2804,6 +3128,7 @@ components:
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
+          example: { title: Dữ liệu không hợp lệ, status: 400, code: VALIDATION_ERROR }
     Unauthorized:
       description: UNAUTHORIZED
       content:
@@ -2813,7 +3138,7 @@ components:
             title: Chưa đăng nhập
             status: 401
             code: UNAUTHORIZED
-            detail: Thiếu hoặc sai access token
+            detail: Thiếu phiên hoặc phiên không hợp lệ
     Forbidden:
       description: FORBIDDEN
       content:
@@ -2840,6 +3165,58 @@ components:
           example: { title: Quá nhiều yêu cầu, status: 429, code: RATE_LIMITED }
 
   schemas:
+    ChatStream:
+      type: string
+      description: Luồng SSE nguyên bản từ agent.
+    ChatMessageRequest:
+      type: object
+      required: [command_id, text]
+      properties:
+        command_id: { type: string, format: uuid }
+        text: { type: string, minLength: 1, maxLength: 4000, pattern: '^[^\x00-\x08\x0B\x0C\x0E-\x1F]*$' }
+        selection:
+          type: object
+          required: [type, ids]
+          properties:
+            type: { type: string, enum: [EVENT, SHOWTIME, ZONE, SEATS, ORDER, TICKET] }
+            ids:
+              type: array
+              minItems: 1
+              uniqueItems: true
+              items: { type: string, format: uuid }
+        upload_ids:
+          type: array
+          maxItems: 4
+          uniqueItems: true
+          description: Mã SVG đã tải trong phiên Admin hiện tại.
+          items: { type: string, format: uuid }
+        visible_action:
+          type: object
+          required: [action_id, version]
+          properties:
+            action_id: { type: string, format: uuid }
+            version: { type: integer, minimum: 1 }
+    ChatConfirmRequest:
+      type: object
+      required: [command_id, version]
+      properties:
+        command_id: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
+        buyer: { $ref: '#/components/schemas/ChatBuyer' }
+        confirm_phrase: { type: string }
+    ChatBuyer:
+      type: object
+      required: [full_name, email, phone]
+      properties:
+        full_name: { type: string, minLength: 1 }
+        email: { type: string, format: email }
+        phone: { type: string, minLength: 1 }
+    ChatRejectRequest:
+      type: object
+      required: [command_id, version]
+      properties:
+        command_id: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
     Problem:
       type: object
       required: [title, status, code]
@@ -2851,9 +3228,9 @@ components:
         code:
           type: string
           enum: [VALIDATION_ERROR, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, INVALID_CREDENTIALS, ACCOUNT_LOCKED,
-                 EMAIL_TAKEN, PHONE_TAKEN, OTP_INVALID, OTP_EXPIRED, OTP_TOO_MANY_ATTEMPTS,
-                 SERVICE_UNAVAILABLE, SEAT_TAKEN, NOT_ENOUGH_STOCK, SHOWTIME_NOT_ON_SALE, ORDER_STATE_INVALID, HOLD_EXPIRED,
-                 PROFILE_REQUIRED, PHONE_VERIFICATION_REQUIRED, MAX_TICKETS_EXCEEDED, IDEMPOTENCY_CONFLICT, TICKET_NOT_VALID, TICKET_USED,
+                 EMAIL_TAKEN, OTP_INVALID, OTP_EXPIRED, OTP_TOO_MANY_ATTEMPTS,
+                 TURN_IN_PROGRESS, ACTION_NOT_PENDING, SERVICE_UNAVAILABLE, SEAT_TAKEN, NOT_ENOUGH_STOCK, SHOWTIME_NOT_ON_SALE, ORDER_STATE_INVALID, HOLD_EXPIRED,
+                 PROFILE_REQUIRED, MAX_TICKETS_EXCEEDED, IDEMPOTENCY_CONFLICT, TICKET_NOT_VALID, TICKET_USED,
                  VENUE_IN_USE, PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE, INVALID_SEAT_LAYOUT, SEAT_LAYOUT_LOCKED, EVENT_LOCKED, EVENT_INCOMPLETE,
                  SHOWTIME_LOCKED, ACTION_STATE_INVALID, RATE_LIMITED]
         errors:
@@ -2920,58 +3297,61 @@ components:
         email: { type: string, format: email }
         phone: { type: string, pattern: '^\+?[0-9]{9,15}$' }
         password: { type: string, minLength: 8 }
-    PhoneOtpRequest:
-      type: object
-      required: [phone]
-      properties:
-        phone:
-          type: string
-          description: >
-            Số di động Việt Nam; bỏ khoảng trắng, dấu chấm, gạch ngang trước khi kiểm
-            ^(\+84|84|0)(3|5|7|8|9)[0-9]{8}$. Lưu dạng +84 và 9 số cuối.
-          pattern: '^[\s.-]*(\+[\s.-]*8[\s.-]*4|8[\s.-]*4|0)[\s.-]*[35789]([\s.-]*[0-9]){8}[\s.-]*$'
-          example: '0912 345 678'
-    PhoneVerifyRequest:
-      type: object
-      required: [otp_session_id, otp]
-      properties:
-        otp_session_id: { type: string, format: uuid }
-        otp: { type: string, pattern: '^[0-9]{6}$' }
     OtpSession:
       type: object
       required: [otp_session_id]
       properties:
         otp_session_id: { type: string, format: uuid }
         expires_at: { type: string, format: date-time }
-        channel: { type: string, enum: [EMAIL, SMS] }
-    TokenPair:
+        channel: { type: string, enum: [EMAIL] }
+    LoginResult:
       type: object
-      required: [access_token, refresh_token, expires_in, user]
+      required: [user]
       properties:
-        access_token: { type: string }
-        refresh_token: { type: string }
-        expires_in: { type: integer, description: Giây }
         user: { $ref: '#/components/schemas/User' }
-    RefreshResult:
+    SessionInfo:
       type: object
-      required: [access_token, expires_in, user]
+      required: [id, user_agent, last_ip, created_at, last_seen_at, expires_at, current]
       properties:
-        access_token: { type: string }
-        profile_completed: { type: boolean, description: Đã khai báo đủ hồ sơ người mua để thanh toán }
-        refresh_token: { type: string, description: Chỉ có khi refresh token được gửi trong JSON }
-        expires_in: { type: integer, description: Giây }
-        user: { $ref: '#/components/schemas/User' }
+        id: { type: string, format: uuid }
+        user_agent:
+          type: [string, 'null']
+          maxLength: 512
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS)'
+        last_ip:
+          type: [string, 'null']
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS)'
+        created_at: { type: string, format: date-time }
+        last_seen_at: { type: string, format: date-time, description: Lần hoạt động gần nhất để hiển thị trong danh sách thiết bị. }
+        expires_at: { type: string, format: date-time }
+        current: { type: boolean }
     User:
       type: object
       properties:
         id: { type: string, format: uuid }
         email: { type: string, format: email }
         phone: { type: string }
-        phone_verified: { type: boolean, description: Luôn được backend trả về; true khi số điện thoại đã xác minh bằng SMS OTP }
         full_name: { type: string }
         avatar_url: { type: string, format: uri }
         role: { type: string, enum: [BUYER, ADMIN] }
         email_verified: { type: boolean, description: true khi email đã xác minh }
+    AttendeeRequest:
+      type: object
+      required: [full_name]
+      properties:
+        full_name: { type: string, description: Từ 1 đến 120 ký tự sau khi bỏ khoảng trắng hai đầu. }
+        email: { type: [string, 'null'], format: email, minLength: 1, maxLength: 254 }
+        phone: { type: [string, 'null'], description: Số E.164 hoặc số di động Việt Nam để chuẩn hoá sang E.164. }
+    AttendeeProfile:
+      type: object
+      required: [id, full_name, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        full_name: { type: string, minLength: 1, maxLength: 120 }
+        email: { type: [string, 'null'], format: email }
+        phone: { type: [string, 'null'], description: Số điện thoại ở định dạng E.164. }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     Buyer:
       type: object
       required: [full_name, phone, email]
@@ -2984,6 +3364,7 @@ components:
     EventStatus: { type: string, enum: [DRAFT, PUBLISHED, CANCELLED] }
     ShowtimeStatus: { type: string, enum: [DRAFT, SCHEDULED, ON_SALE, SALES_CLOSED, FINISHED, CANCELLED] }
     SeatStatus: { type: string, enum: [AVAILABLE, HELD, SOLD, BLOCKED] }
+    ZoneKind: { type: string, enum: [SEATED, STANDING] }
     OrderStatus: { type: string, enum: [PENDING, PAID, EXPIRED, CANCELLED, NEEDS_REVIEW, REJECTED] }
     PaymentStatus: { type: string, enum: [OPEN, SUCCEEDED, FAILED, EXPIRED] }
     TicketStatus: { type: string, enum: [ISSUED, USED, VOID] }
@@ -3300,6 +3681,7 @@ components:
           $ref: '#/components/schemas/EventCategory'
         status:
           $ref: '#/components/schemas/EventStatus'
+        visible: { type: boolean }
         poster_mobile_url:
           type: string
           format: uri
@@ -3414,26 +3796,50 @@ components:
           properties:
             id: { type: string, format: uuid }
             status: { $ref: '#/components/schemas/EventStatus' }
+            visible: { type: boolean, description: Hiển thị công khai của sự kiện trong API quản trị. }
             venue: { $ref: '#/components/schemas/Venue' }
             zone_prices:
               type: array
-              description: Cấu hình khu lưu trên server, chỉ trả ở API quản trị.
+              description: Cấu hình gán hạng vé (ticket_type) cho khu lưu trên server, chỉ trả ở API quản trị.
               items: { $ref: '#/components/schemas/ZonePriceInput' }
             price_tiers:
               type: array
+              description: Danh sách hạng vé (ticket_type) và giá hiệu lực của sự kiện.
               items: { $ref: '#/components/schemas/PriceTier' }
+            ticket_types:
+              type: array
+              description: Danh sách hạng vé (ticket_type) và giá hiệu lực của sự kiện.
+              items: { $ref: '#/components/schemas/TicketType' }
+            sku_count:
+              type: integer
+              description: Tổng số lựa chọn bán (sku) đã sinh cho sự kiện (chỉ trả ở API quản trị).
             showtimes:
               type: array
               items: { $ref: '#/components/schemas/Showtime' }
+    EventVisibilityInput:
+      type: object
+      description: Đầu vào ẩn hoặc hiển thị lại sự kiện đã công bố.
+      required: [visible, reason]
+      properties:
+        visible:
+          type: boolean
+          description: true để hiển thị lại công khai, false để ẩn sự kiện khỏi kênh người mua.
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          pattern: '[\s\S]*\S[\s\S]*'
+          description: Lý do ẩn hoặc hiển thị lại sự kiện (không trống, tối đa 500 ký tự).
     PriceTierInput:
       type: object
+      description: Đầu vào tạo hoặc cập nhật hạng vé (ticket_type) và mức giá hiệu lực của hạng.
       required: [name, price]
       properties:
         id:
           type: string
           format: uuid
           description: >
-            ID hạng giá hiện có của sự kiện khi cập nhật.
+            ID hạng vé (ticket_type) hiện có của sự kiện khi cập nhật.
             Nếu không gửi, dùng lại hạng cùng tên sau khi bỏ
             khoảng trắng hoặc tạo mới nếu chưa có.
         name:
@@ -3447,28 +3853,59 @@ components:
           format: int64
           minimum: 0
           maximum: 4611686018427387
-          description: Giá một vé, đơn vị VND.
+          description: Giá một vé theo hạng (ticket_type), đơn vị VND.
           example: 500000
         color:
           type: string
           pattern: '^#[0-9A-Fa-f]{6}$'
           example: '#C8A2C8'
+    TicketTypeInput:
+      $ref: '#/components/schemas/PriceTierInput'
 
     ZonePriceInput:
       type: object
-      required: [zone_id, price_tier_id]
+      description: Gán hạng vé cho một khu để sinh SKU. Gửi ticket_type_id hoặc price_tier_id. Nếu gửi cả hai, chúng phải cùng giá trị.
+      required: [zone_id]
       properties:
         zone_id:
           type: string
           format: uuid
-          description: Khu thuộc layout của sự kiện; dữ liệu cũ dùng layout từ các suất chưa hủy.
+          description: Khu thuộc layout của sự kiện.
         display_name: { type: string, minLength: 1, maxLength: 200, description: Tên khu riêng của sự kiện. Bỏ trống để dùng tên gốc. }
         price_tier_id:
           type: string
           format: uuid
-          description: Hạng giá thuộc đúng sự kiện.
+          deprecated: true
+          description: Tên trường tương thích cho ticket_type_id.
+        ticket_type_id:
+          type: string
+          format: uuid
+          description: ID hạng vé (ticket_type) thuộc đúng sự kiện (tương đương price_tier_id).
+    ZoneSkuPreviewItem:
+      type: object
+      required: [zone_id, zone_name, kind, ticket_type_id, ticket_type_name, price, sku_count]
+      properties:
+        zone_id: { type: string, format: uuid }
+        zone_name: { type: string }
+        kind: { type: string, enum: [SEATED, STANDING] }
+        ticket_type_id: { type: string, format: uuid }
+        ticket_type_name: { type: string }
+        price: { type: integer, format: int64, description: Giá hiệu lực hiện tại của hạng vé (VND). }
+        sku_count: { type: integer, minimum: 0, description: 'Số SKU được tạo cho khu này (khu ngồi = số ghế, khu đứng = 1).' }
+    ZoneSkuPreview:
+      type: object
+      required: [event_id, total_sku_count, seated_sku_count, standing_sku_count, zones]
+      properties:
+        event_id: { type: string, format: uuid }
+        total_sku_count: { type: integer, minimum: 0, description: Tổng số lựa chọn bán (sku) được tạo cho sự kiện. }
+        seated_sku_count: { type: integer, minimum: 0, description: Số SKU vé ngồi (1 SKU cho mỗi cặp ghế + hạng). }
+        standing_sku_count: { type: integer, minimum: 0, description: Số SKU vé đứng (1 SKU cho mỗi cặp khu + hạng). }
+        zones:
+          type: array
+          items: { $ref: '#/components/schemas/ZoneSkuPreviewItem' }
     SkuPriceInput:
       type: object
+      description: Đầu vào đặt hoặc hẹn giờ đổi giá cho hạng vé (ticket_type_price).
       required: [price]
       properties:
         price:
@@ -3476,7 +3913,7 @@ components:
           format: int64
           minimum: 0
           maximum: 4611686018427387
-          description: Giá mới (VND).
+          description: Giá mới của hạng vé (VND).
         effective_from:
           type: [string, 'null']
           format: date-time
@@ -3484,29 +3921,51 @@ components:
         reason:
           type: [string, 'null']
           maxLength: 500
+    TicketTypePriceInput:
+      $ref: '#/components/schemas/SkuPriceInput'
     SkuPrice:
       type: object
-      required: [id, sku_id, price, effective_from, created_by, created_at]
+      description: Một phiên bản giá trong lịch sử giá của hạng vé (ticket_type_price).
+      required: [id, sku_id, ticket_type_id, price, effective_from, created_by, created_at]
       properties:
         id: { type: string, format: uuid }
-        sku_id: { type: string, format: uuid }
+        sku_id: { type: string, format: uuid, deprecated: true, description: Tên trường tương thích cho ticket_type_id. }
+        ticket_type_id: { type: string, format: uuid, description: ID hạng vé sở hữu phiên bản giá này. }
         price: { type: integer, format: int64, minimum: 0, maximum: 4611686018427387 }
         effective_from: { type: string, format: date-time }
         created_by: { type: string, format: uuid }
         reason: { type: [string, 'null'] }
         created_at: { type: string, format: date-time }
+    TicketTypePrice:
+      $ref: '#/components/schemas/SkuPrice'
     PriceTier:
       type: object
+      description: Hạng vé (ticket_type) của sự kiện kèm giá có hiệu lực theo hạng.
       required: [name, price]
       properties:
-        id: { type: string, format: uuid }
+        id: { type: string, format: uuid, description: ID hạng vé (ticket_type). }
+        ticket_type_id: { type: string, format: uuid, description: ID hạng vé (ticket_type). }
         name: { type: string }
-        price: { type: integer, format: int64, minimum: 0, description: Giá hiện hành tại thời điểm đọc }
+        price: { type: integer, format: int64, minimum: 0, description: Giá có hiệu lực của hạng vé tại thời điểm đọc }
         color: { type: string, example: '#C8A2C8' }
         prices:
           type: array
-          description: Lịch sử và lịch hẹn đổi giá (chỉ trả ở API quản trị).
+          description: Lịch sử và lịch hẹn đổi giá theo hạng vé (ticket_type_price, chỉ trả ở API quản trị).
           items: { $ref: '#/components/schemas/SkuPrice' }
+    TicketType:
+      $ref: '#/components/schemas/PriceTier'
+    Sku:
+      type: object
+      description: Lựa chọn bán (sku) gắn sự kiện + hạng vé (ticket_type) + ghế cụ thể (vé ngồi) hoặc khu (vé đứng).
+      required: [id, event_id, ticket_type_id, price]
+      properties:
+        id: { type: string, format: uuid }
+        event_id: { type: string, format: uuid }
+        ticket_type_id: { type: string, format: uuid }
+        ticket_type_name: { type: string }
+        seat_id: { type: [string, 'null'], format: uuid }
+        zone_id: { type: [string, 'null'], format: uuid }
+        price: { type: integer, format: int64, minimum: 0, description: Giá có hiệu lực hiện hành lấy từ hạng vé (ticket_type_price). }
     ShowtimeInput:
       type: object
       properties:
@@ -3538,8 +3997,10 @@ components:
             properties:
               zone_id: { type: string, format: uuid }
               name: { type: string }
-              kind: { type: string, enum: [SEATED, STANDING] }
+              kind: { $ref: '#/components/schemas/ZoneKind' }
+              sku_id: { type: [string, 'null'], format: uuid, description: 'ID lựa chọn bán (sku) đối với khu STANDING; null đối với khu SEATED.' }
               tier: { $ref: '#/components/schemas/PriceTier' }
+              ticket_type: { $ref: '#/components/schemas/TicketType' }
               seats_left: { type: integer, description: Chỉ với STANDING }
               seats:
                 type: array
@@ -3547,21 +4008,57 @@ components:
                   type: object
                   properties:
                     seat_id: { type: string, format: uuid }
+                    sku_id: { type: [string, 'null'], format: uuid, description: ID lựa chọn bán (sku) của ghế. }
+                    ticket_type_id: { type: [string, 'null'], format: uuid, description: ID hạng vé (ticket_type) của ghế. }
+                    tier: { type: [string, 'null'], description: Tên hạng vé của lựa chọn bán. }
+                    price: { type: [integer, 'null'], format: int64, description: Giá có hiệu lực của lựa chọn bán theo hạng vé. }
                     row: { type: string }
                     number: { type: integer }
-                    seat_type: { type: string, enum: [STANDARD, COUPLE, WHEELCHAIR] }
-                    pair_seat_id: { type: [string, 'null'], format: uuid }
                     status: { $ref: '#/components/schemas/SeatStatus' }
                     x: { type: number }
                     y: { type: number }
+
+    SeatSuggestion:
+      type: object
+      required: [showtime_id, zone_id, quantity, seats, together, seats_left, unit_price, total, currency, observed_at]
+      properties:
+        showtime_id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        quantity: { type: integer, minimum: 1, maximum: 10 }
+        seats:
+          type: array
+          description: Ghế gợi ý theo thứ tự hàng và số ghế. Rỗng khi khu còn ít hơn quantity ghế trống.
+          items:
+            type: object
+            required: [seat_id, row, number, row_rank]
+            properties:
+              seat_id: { type: string, format: uuid }
+              row: { type: string }
+              number: { type: integer }
+              row_rank: { type: integer, minimum: 1, description: Thứ hạng tự nhiên trên mọi hàng của khu trong layout. Hàng sát sân có hạng 1 kể cả khi đã hết ghế trống. }
+        together: { type: boolean, description: Chỉ true khi nhóm có ghế và mọi ghế cùng hàng với số liên tiếp. }
+        seats_left: { type: integer, minimum: 0, description: Tổng số ghế trống trong khu tại thời điểm đọc. }
+        unit_price:
+          type: [integer, 'null']
+          format: int64
+          description: Giá hạng vé của khu. Null khi khu chưa gán hạng giá.
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS)'
+        total:
+          type: [integer, 'null']
+          format: int64
+          description: Đơn giá nhân số ghế gợi ý. Null khi chưa có giá hoặc danh sách ghế rỗng.
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS)'
+        currency: { type: string, enum: [VND] }
+        observed_at: { type: string, format: date-time }
 
     HoldRequest:
       type: object
       description: |
         Gửi đúng một trong hai dạng: seat_ids cho khu ngồi hoặc zone_id + quantity cho khu đứng.
+        Hệ thống phân giải lựa chọn bán (sku) từ ghế hoặc khu đã chọn, kiểm tra hạng vé (ticket_type),
+        lấy giá có hiệu lực (ticket_type_price) và giữ tồn trong cùng giao dịch với việc tạo đơn.
         Gửi cả hai dạng, không gửi dạng nào, zone_id thiếu quantity hoặc quantity thiếu zone_id → 400 VALIDATION_ERROR.
         seat_ids nếu gửi thì không được rỗng; service kiểm tra, rỗng → 400 VALIDATION_ERROR.
-        Ghế đôi tự giữ kèm ghế cặp.
       properties:
         seat_ids:
           type: array
@@ -3575,12 +4072,15 @@ components:
       type: object
       properties:
         id: { type: string, format: uuid }
+        sku_id: { type: [string, 'null'], format: uuid, description: ID lựa chọn bán (sku) đã chọn lúc giữ chỗ. }
+        ticket_type_id: { type: [string, 'null'], format: uuid, description: ID hạng vé (ticket_type) của lựa chọn bán. }
         zone: { type: string }
         row: { type: [string, 'null'] }
         number: { type: [integer, 'null'] }
         seat_id: { type: [string, 'null'], format: uuid }
-        tier: { type: string }
-        unit_price: { type: integer, format: int64 }
+        tier: { type: string, description: Tên hạng vé (ticket_type). }
+        ticket_type: { type: string, description: Tên hạng vé (ticket_type). }
+        unit_price: { type: integer, format: int64, description: Giá một vé đã chốt lúc giữ chỗ (VND). }
         quantity: { type: integer, minimum: 1, description: 'Số vé của dòng: ghế ngồi luôn 1, khu đứng là số chỗ đã giữ' }
     Order:
       type: object
@@ -3621,7 +4121,6 @@ components:
         role: { type: string, enum: [BUYER, ADMIN] }
         status: { type: string, enum: [UNVERIFIED, ACTIVE, LOCKED, DELETED], description: Trạng thái suy ra tại thời điểm đọc }
         email_verified_at: { type: [string, 'null'], format: date-time }
-        phone_verified_at: { type: [string, 'null'], format: date-time }
         admin_locked: { type: boolean }
         has_password: { type: boolean }
         locked_until: { type: [string, 'null'], format: date-time }
@@ -3665,10 +4164,14 @@ components:
         event: { $ref: '#/components/schemas/EventSummary' }
         showtime: { $ref: '#/components/schemas/Showtime' }
         venue: { $ref: '#/components/schemas/Venue' }
+        sku_id: { type: [string, 'null'], format: uuid, description: ID lựa chọn bán (sku) của vé. }
+        ticket_type_id: { type: [string, 'null'], format: uuid, description: ID hạng vé (ticket_type) của vé. }
         zone: { type: string }
         row: { type: [string, 'null'] }
         number: { type: [integer, 'null'] }
-        tier: { type: string }
+        tier: { type: string, description: Tên hạng vé (ticket_type). }
+        ticket_type: { type: string, description: Tên hạng vé (ticket_type). }
+        unit_price: { type: [integer, 'null'], format: int64, description: Số tiền một vé đã chốt lúc giữ chỗ (VND). }
         used_at: { type: [string, 'null'], format: date-time }
     CheckinResult:
       type: object
