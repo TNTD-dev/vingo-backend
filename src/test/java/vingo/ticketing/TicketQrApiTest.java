@@ -3,11 +3,13 @@ package vingo.ticketing;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.ByteArrayInputStream;
+import java.util.Map;
 import java.util.UUID;
 
 import javax.imageio.ImageIO;
 
 import com.google.zxing.BinaryBitmap;
+import com.google.zxing.DecodeHintType;
 import com.google.zxing.ResultMetadataType;
 import com.google.zxing.client.j2se.BufferedImageLuminanceSource;
 import com.google.zxing.common.HybridBinarizer;
@@ -114,8 +116,10 @@ class TicketQrApiTest extends TicketingTestSupport {
         assertThat(image).isNotNull();
         assertThat(image.getWidth()).isEqualTo(320);
         assertThat(image.getHeight()).isEqualTo(320);
+        // Ảnh PNG từ API chỉ chứa mã QR thẳng, nên có thể đọc trực tiếp các ô của mã.
         var result = new QRCodeReader().decode(new BinaryBitmap(
-                new HybridBinarizer(new BufferedImageLuminanceSource(image))));
+                new HybridBinarizer(new BufferedImageLuminanceSource(image))),
+                Map.of(DecodeHintType.PURE_BARCODE, true));
         assertThat(result.getResultMetadata()).containsEntry(ResultMetadataType.ERROR_CORRECTION_LEVEL, "M");
         return result.getText();
     }

@@ -39,6 +39,18 @@ class ChatProxyTest extends IntegrationTest {
                 requestBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 String state = mode.get();
                 if (state.equals("disconnect")) { exchange.close(); return; }
+                if (state.equals("sse-slow")) {
+                    // Frame đầu gửi ngay, frame sau cách 1,5 giây: backend phải chuyển tiếp frame đầu ngay khi nhận.
+                    exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+                    exchange.sendResponseHeaders(200, 0);
+                    var out = exchange.getResponseBody();
+                    out.write(SSE.getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    try { Thread.sleep(1500); } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+                    out.write(SSE.getBytes(StandardCharsets.UTF_8));
+                    exchange.close();
+                    return;
+                }
                 int status = state.startsWith("error:") ? Integer.parseInt(state.split(":")[1]) : state.equals("conflict") ? 409 : 200;
                 String body = state.equals("sse") ? SSE : state.equals("conflict")
                         ? "{\"code\":\"TURN_IN_PROGRESS\"}" : "{\"state\":\"COMPLETED\"}";
@@ -87,6 +99,20 @@ class ChatProxyTest extends IntegrationTest {
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).isEqualTo(SSE);
         assertThat(JSON.readTree(requestBody.get()).has("upload_ids")).isFalse();
+    }
+    @Test void messages_forwardsFirstFrameBeforeAgentFinishes() throws Exception {
+        mode.set("sse-slow");
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/chat/conversations/" + UUID.randomUUID() + "/messages"))
+                .header("Authorization", "Bearer " + tokenFor(Role.BUYER)).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"command_id\":\"" + UUID.randomUUID() + "\",\"text\":\"Chào\"}")).build();
+        long start = System.nanoTime();
+        var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofInputStream());
+        byte[] firstFrame = new byte[SSE.getBytes(StandardCharsets.UTF_8).length];
+        try (var input = response.body()) { input.readNBytes(firstFrame, 0, firstFrame.length); }
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+        assertThat(new String(firstFrame, StandardCharsets.UTF_8)).isEqualTo(SSE);
+        // Frame đầu tới trong vòng 1 giây dù agent còn 1,5 giây nữa mới xong: không bị giữ lại trong bộ đệm.
+        assertThat(elapsedMs).isLessThan(1000);
     }
     @Test void proxy_returns409_withAgentCode() {
         mode.set("conflict");

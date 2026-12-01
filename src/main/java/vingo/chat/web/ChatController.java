@@ -7,6 +7,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import org.springframework.web.context.request.NativeWebRequest;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.context.request.async.CallableProcessingInterceptor;
 import org.springframework.web.context.request.async.WebAsyncUtils;
 import jakarta.servlet.http.HttpServletRequest;
@@ -90,6 +92,8 @@ public class ChatController implements ChatApi {
     }
     private ResponseEntity<StreamingResponseBody> stream(String path, Object body) {
         var response = service.request("POST", path, service.encode(body), "application/json", true, currentUser.require());
+        // Giữ servlet response từ request thread để flush được trong thread chạy StreamingResponseBody.
+        var servletResponse = ((ServletRequestAttributes) RequestContextHolder.currentRequestAttributes()).getResponse();
         // Timeout riêng cho chat: một turn có thể kéo dài 120 giây.
         WebAsyncUtils.getAsyncManager(request)
                 .registerCallableInterceptor(ChatController.class, new CallableProcessingInterceptor() {
@@ -116,7 +120,9 @@ public class ChatController implements ChatApi {
                 int size;
                 while ((size = input.read(buffer)) != -1) {
                     output.write(buffer, 0, size);
-                    output.flush();
+                    // Spring bọc output bằng NonFlushingOutputStream nên output.flush() không làm gì; flush ở servlet
+                    // response thì frame SSE mới tới trình duyệt ngay thay vì dồn tới hết lượt.
+                    servletResponse.flushBuffer();
                 }
             }
         };
