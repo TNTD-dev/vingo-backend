@@ -10,6 +10,7 @@ public record EventDetails(
         List<Session> showtimes,
         LayoutSelection selection,
         List<ZonePriceChange> zonePrices,
+        List<UUID> disabledZoneIds,
         int skuCount
 ) {
     public EventDetails(
@@ -17,9 +18,20 @@ public record EventDetails(
             List<Tier> priceTiers,
             List<Session> showtimes,
             LayoutSelection selection,
+            List<ZonePriceChange> zonePrices,
+            int skuCount
+    ) {
+        this(header, priceTiers, showtimes, selection, zonePrices, List.of(), skuCount);
+    }
+
+    public EventDetails(
+            Header header,
+            List<Tier> priceTiers,
+            List<Session> showtimes,
+            LayoutSelection selection,
             List<ZonePriceChange> zonePrices
     ) {
-        this(header, priceTiers, showtimes, selection, zonePrices, 0);
+        this(header, priceTiers, showtimes, selection, zonePrices, List.of(), 0);
     }
 
     public record LayoutSelection(UUID venueId, UUID layoutId) {}

@@ -137,10 +137,14 @@ class EventDetailRepository {
                         JOIN event e ON e.id = s.event_id
                         WHERE s.event_id = :id AND e.status <> 'DRAFT'
                           AND NOT EXISTS (SELECT 1 FROM seat_inventory si
+                                          JOIN event_zone ez ON ez.event_id = s.event_id AND ez.zone_id = si.zone_id
+                                                            AND ez.sales_enabled = true AND ez.ticket_type_id IS NOT NULL
                                           WHERE si.showtime_id = s.id
                                             AND (si.status = 'AVAILABLE'
                                                  OR (si.status = 'HELD' AND si.held_until < :now)))
                           AND NOT EXISTS (SELECT 1 FROM standing_inventory z
+                                          JOIN event_zone ez ON ez.event_id = s.event_id AND ez.zone_id = z.zone_id
+                                                            AND ez.sales_enabled = true AND ez.ticket_type_id IS NOT NULL
                                           WHERE z.showtime_id = s.id AND z.capacity - z.sold - z.held > 0)
                         """)
                 .param("id", eventId)
