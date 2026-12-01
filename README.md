@@ -330,7 +330,8 @@ Lưu ý: trang return của VNPay **chỉ để hiển thị**. Trạng thái đ
 | `VNPAY_HASH_SECRET` | (từ email sandbox) | Khoá ký HMAC-SHA512 |
 | `VNPAY_PAY_URL` | `https://sandbox.vnpayment.vn/paymentv2/vpcpay.html` | Trang thanh toán |
 | `VNPAY_API_URL` | `https://sandbox.vnpayment.vn/merchant_webapi/api/transaction` | querydr |
-| `VNPAY_RETURN_URL` | `https://<web-domain>/payment/result` | Trang return |
+| `VNPAY_RETURN_URL` | `https://<domain>/api/v1/payments/vnpay/return` | Callback VNPay gọi về backend (sau đó redirect 302 sang frontend) |
+| `VNPAY_FRONTEND_RETURN_URL` | `https://<domain>/payment/vnpay-return` | Route frontend nhận người mua quay về từ VNPay |
 | `MAIL_API_KEY` | | Nhà cung cấp email |
 | `MAIL_FROM` | `no-reply@<domain>` | |
 | `SENTRY_DSN` | | Báo lỗi |

@@ -24,7 +24,7 @@ vingo:
     pay-url: https://sandbox.vnpayment.vn/paymentv2/vpcpay.html
     api-url: http://vnpay.invalid/querydr
     return-url: http://localhost:8080/api/v1/payments/vnpay/return
-    frontend-return-url: http://localhost:5173/payment/result
+    frontend-return-url: http://localhost:3000/payment/vnpay-return
 server:
   tomcat:
     # Test tranh chấp gửi đồng thời 1.000 request; hàng đợi phải chứa đủ đợt kết nối.
