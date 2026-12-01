@@ -138,7 +138,7 @@ class VnpayQueryTest extends PaymentTestSupport {
         var res = callReturn(params).expectStatus().isEqualTo(302);
         String location = res.returnResult(Void.class).getResponseHeaders().getFirst("Location");
 
-        assertThat(location).startsWith("http://localhost:5173/payment/result");
+        assertThat(location).startsWith("http://localhost:3000/payment/vnpay-return");
         assertThat(orderStatus(orderId)).isEqualTo("PENDING");
         assertThat(ticketCount(orderId)).isZero();
     }
@@ -157,7 +157,7 @@ class VnpayQueryTest extends PaymentTestSupport {
         var res = callReturn(params).expectStatus().isEqualTo(302);
         String location = res.returnResult(Void.class).getResponseHeaders().getFirst("Location");
 
-        assertThat(location).startsWith("http://localhost:5173/payment/result");
+        assertThat(location).startsWith("http://localhost:3000/payment/vnpay-return");
         assertThat(orderStatus(orderId)).isEqualTo("PAID");
         assertThat(ticketCount(orderId)).isEqualTo(1);
     }
