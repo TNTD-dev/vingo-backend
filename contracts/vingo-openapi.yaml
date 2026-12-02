@@ -967,12 +967,17 @@ paths:
       tags: [Booking]
       summary: Giữ ghế 10 phút và tạo đơn PENDING (tất cả hoặc không)
       description: |
-        Khu ngồi gửi seat_ids. Khu đứng gửi zone_id + quantity.
+        Khu ngồi gửi seat_ids, khu đứng gửi standing (hoặc dạng cũ zone_id + quantity); có thể gửi cả hai trong một đơn.
         Phiên yêu cầu tài khoản đã xác minh email.
         Đơn PENDING cũ đã quá hạn của khách cho suất này sẽ được đóng trước.
         Nếu khách đã có đơn PENDING còn hạn cho suất này → 409 ORDER_STATE_INVALID; muốn đổi ghế thì huỷ rồi giữ lại.
         Vượt max_tickets_per_order của sự kiện → 422 MAX_TICKETS_EXCEEDED.
         Suất không tồn tại hoặc DRAFT → 404 NOT_FOUND.
+        Một đơn có thể gồm nhiều khu: seat_ids thuộc nhiều khu ngồi khác nhau và/hoặc standing gồm nhiều khu đứng.
+        Tổng số vé của mọi dòng không vượt max_tickets_per_order. Một dòng thiếu chỗ thì cả đơn không được giữ (tất cả hoặc không gì).
+        Cooldown giữ lại tính theo suất: khách đã giữ rồi nhả không thanh toán (đơn EXPIRED hoặc CANCELLED) từ rehold-max lần
+        trong rehold-window trên cùng một suất thì mọi lần giữ tiếp theo của suất đó, ghế hay khu nào cũng vậy,
+        bị 429 RATE_LIMITED kèm Retry-After cho tới khi hết rehold-cooldown kể từ lần nhả gần nhất.
       parameters:
         - $ref: '#/components/parameters/ShowtimeId'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -4120,20 +4125,45 @@ components:
     HoldRequest:
       type: object
       description: |
-        Gửi đúng một trong hai dạng: seat_ids cho khu ngồi hoặc zone_id + quantity cho khu đứng.
-        Hệ thống phân giải lựa chọn bán (sku) từ ghế hoặc khu đã chọn, kiểm tra hạng vé (ticket_type),
-        lấy giá có hiệu lực (ticket_type_price) và giữ tồn trong cùng giao dịch với việc tạo đơn.
-        Gửi cả hai dạng, không gửi dạng nào, zone_id thiếu quantity hoặc quantity thiếu zone_id → 400 VALIDATION_ERROR.
-        seat_ids nếu gửi thì không được rỗng; service kiểm tra, rỗng → 400 VALIDATION_ERROR.
+        Một đơn gồm nhiều dòng giữ chỗ trong cùng một suất:
+        - `seat_ids`: ghế của khu ngồi. Có thể thuộc nhiều khu ngồi khác nhau, mỗi ghế được tính giá theo hạng vé của khu chứa nó.
+        - `standing`: danh sách khu đứng, mỗi phần tử gồm `zone_id` và `quantity`. Mỗi khu chỉ xuất hiện một lần.
+        - Dạng cũ `zone_id` + `quantity` (một khu đứng) vẫn hợp lệ và tương đương `standing` có một phần tử;
+          không dùng chung với `seat_ids` hoặc `standing`.
+        Phải có ít nhất một dòng (seat_ids, standing hoặc dạng cũ). Hệ thống phân giải lựa chọn bán (sku) từ ghế hoặc khu đã chọn,
+        kiểm tra hạng vé (ticket_type), lấy giá có hiệu lực (ticket_type_price) và giữ tồn trong cùng giao dịch với việc tạo đơn.
+        Không gửi dòng nào, zone_id thiếu quantity hoặc quantity thiếu zone_id, dạng cũ kèm seat_ids hoặc standing,
+        khu đứng trùng nhau, seat_ids hoặc standing rỗng khi đã gửi → 400 VALIDATION_ERROR.
+        Tổng số vé của mọi dòng vượt max_tickets_per_order → 422 MAX_TICKETS_EXCEEDED.
       properties:
         seat_ids:
           type: array
           maxItems: 20
           items: { type: string, format: uuid }
+        standing:
+          type: array
+          maxItems: 10
+          items: { $ref: '#/components/schemas/HoldStandingLine' }
+        zone_id:
+          type: string
+          format: uuid
+          description: Dạng cũ, một khu đứng; dùng cùng quantity.
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 20
+          description: Dạng cũ, số chỗ khu đứng; dùng cùng zone_id.
+      example:
+        seat_ids: ['019a71b0-0000-7000-8000-000000000001', '019a71b0-0000-7000-8000-000000000002']
+        standing:
+          - { zone_id: '019a71b0-0000-7000-8000-0000000000a1', quantity: 2 }
+    HoldStandingLine:
+      type: object
+      description: Một dòng khu đứng trong yêu cầu giữ chỗ.
+      required: [zone_id, quantity]
+      properties:
         zone_id: { type: string, format: uuid }
         quantity: { type: integer, minimum: 1, maximum: 20 }
-      example:
-        seat_ids: ['019a71b0-0000-7000-8000-000000000001']
     OrderItem:
       type: object
       properties:

@@ -7,6 +7,7 @@ import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -439,13 +440,11 @@ public class BookingService {
     }
 
     private Order createHold(UUID userId, UUID showtimeId, HoldRequest request) {
-        validate(request);
-        boolean seated = request.getSeatIds() != null && !request.getSeatIds().isEmpty();
-        if (seated) {
-            // Lấy khoá trước khi đọc đồng hồ: yêu cầu có thể phải chờ yêu cầu khác của cùng user trên cùng suất,
-            // nên mọi mốc thời gian (mở bán, quá hạn, cooldown, expiresAt) phải tính sau khi đã có khoá.
-            repository.lockReholdScope(userId, showtimeId);
-        }
+        var plan = HoldPlan.from(request);
+        // Cooldown tính theo (user, suất) cho mọi lần giữ, ghế hay khu đứng đều vậy, nên luôn lấy khoá này.
+        // Lấy khoá trước khi đọc đồng hồ: yêu cầu có thể phải chờ yêu cầu khác của cùng user trên cùng suất,
+        // nên mọi mốc thời gian (mở bán, quá hạn, cooldown, expiresAt) phải tính sau khi đã có khoá.
+        repository.lockReholdScope(userId, showtimeId);
         var pending = repository.lockPendingOrder(userId, showtimeId);
         OffsetDateTime now = OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
 
@@ -462,22 +461,23 @@ public class BookingService {
             if (old.expiresAt().isAfter(now)) {
                 throw new DomainException(ErrorCode.ORDER_STATE_INVALID, "Đã có đơn đang giữ cho suất này");
             }
-            repository.lockReplacementInventory(old, seated ? request.getSeatIds() : List.of(), request.getZoneId());
+            repository.lockReplacementInventory(old, plan.seatIds(), plan.standingZoneIds());
             expirePendingOrder(old, now);
         });
 
-        List<HoldItem> items;
-        if (seated) {
-            var seatIds = new LinkedHashSet<>(request.getSeatIds());
-            items = repository.seatItems(showtimeId, seatIds, now);
-            requireAllSeats(items, seatIds.size());
-            // Sau khi đơn cũ quá hạn đã được đóng ở trên, để lần hết hạn vừa rồi cũng được tính.
-            enforceReholdCooldown(userId, showtimeId, items, now);
-        } else {
-            items = List.of(repository.standingItem(showtimeId, request.getZoneId(), request.getQuantity(), now)
+        List<HoldItem> items = new ArrayList<>();
+        if (plan.hasSeats()) {
+            var seatItems = repository.seatItems(showtimeId, new LinkedHashSet<>(plan.seatIds()), now);
+            requireAllSeats(seatItems, plan.seatIds().size());
+            items.addAll(seatItems);
+        }
+        for (var line : plan.standing()) {
+            items.add(repository.standingItem(showtimeId, line.zoneId(), line.quantity(), now)
                     .orElseThrow(() -> new DomainException(ErrorCode.VALIDATION_ERROR,
                             "Khu đứng không thuộc suất diễn")));
         }
+        // Sau khi đơn cũ quá hạn đã được đóng ở trên, để lần hết hạn vừa rồi cũng được tính.
+        enforceReholdCooldown(userId, showtimeId, now);
         int quantity = items.stream().mapToInt(HoldItem::quantity).sum();
         if (quantity > sale.maxTicketsPerOrder()) {
             throw new DomainException(ErrorCode.MAX_TICKETS_EXCEEDED, "Vượt số vé tối đa mỗi đơn");
@@ -492,20 +492,21 @@ public class BookingService {
 
         OffsetDateTime expiresAt = now.plus(holdTtl);
         UUID orderId = createOrder(userId, showtimeId, total, expiresAt, now);
-        if (seated) {
-            var seatIds = items.stream().map(HoldItem::seatId).toList();
-            var held = new HashSet<>(repository.holdSeats(showtimeId, seatIds, orderId, expiresAt, now));
-            if (held.size() != seatIds.size()) {
-                var taken = seatIds.stream().filter(id -> !held.contains(id)).toList();
+        if (plan.hasSeats()) {
+            var held = new HashSet<>(repository.holdSeats(showtimeId, plan.seatIds(), orderId, expiresAt, now));
+            if (held.size() != plan.seatIds().size()) {
+                var taken = plan.seatIds().stream().filter(id -> !held.contains(id)).toList();
                 Map<UUID, Integer> requestedByZone = new LinkedHashMap<>();
-                items.forEach(item -> requestedByZone.merge(item.zoneId(), item.quantity(), Integer::sum));
+                items.stream().filter(item -> item.seatId() != null)
+                        .forEach(item -> requestedByZone.merge(item.zoneId(), item.quantity(), Integer::sum));
                 throw new SeatHoldConflict(taken, requestedByZone);
             }
-        } else {
-            UUID zoneId = request.getZoneId();
-            if (!repository.holdStanding(showtimeId, zoneId, quantity)) {
+        }
+        // Khu đứng khoá theo thứ tự zone_id (ghế khoá theo seat_id trước), để hai đơn nhiều khu không khoá chéo nhau.
+        for (var line : plan.standing()) {
+            if (!repository.holdStanding(showtimeId, line.zoneId(), line.quantity())) {
                 throw new DomainException(ErrorCode.NOT_ENOUGH_STOCK, "Khu đứng không đủ chỗ", Map.of(
-                        "seats_left", repository.seatsLeft(showtimeId, zoneId)));
+                        "seats_left", repository.seatsLeft(showtimeId, line.zoneId())));
             }
         }
 
@@ -520,33 +521,73 @@ public class BookingService {
         return order;
     }
 
-    private void enforceReholdCooldown(UUID userId, UUID showtimeId, List<HoldItem> items, OffsetDateTime now) {
-        var seatIds = items.stream().map(HoldItem::seatId).toList();
-        repository.lastReleaseOfOverheldSeats(userId, showtimeId, seatIds, now.minus(reholdWindow), reholdMax)
+    /**
+     * Cooldown giữ lại tính theo suất: user đã giữ rồi nhả không thanh toán (đơn EXPIRED hoặc CANCELLED) từ
+     * {@code rehold-max} lần trong {@code rehold-window} trên một suất thì mọi lần giữ tiếp theo của suất đó,
+     * ghế hay khu nào cũng vậy, phải chờ {@code rehold-cooldown} kể từ lần nhả gần nhất.
+     */
+    private void enforceReholdCooldown(UUID userId, UUID showtimeId, OffsetDateTime now) {
+        repository.lastReleaseInShowtime(userId, showtimeId, now.minus(reholdWindow), reholdMax)
                 .map(lastRelease -> lastRelease.plus(reholdCooldown))
                 .filter(until -> until.isAfter(now))
                 .ifPresent(until -> {
                     long seconds = (Duration.between(now, until).toMillis() + 999) / 1000;
                     log.atInfo().addKeyValue(LogKeys.USER_ID, userId).addKeyValue("showtime_id", showtimeId)
-                            .log("Chặn giữ lại ghế trong thời gian cooldown, còn {}s", seconds);
+                            .log("Chặn giữ lại trong thời gian cooldown của suất, còn {}s", seconds);
                     throw new RateLimitedException(seconds);
                 });
     }
 
-    private static void validate(HoldRequest request) {
-        if (request == null) {
-            throw new DomainException(ErrorCode.VALIDATION_ERROR, "Thiếu yêu cầu giữ chỗ");
+    private record StandingLine(UUID zoneId, int quantity) {}
+
+    /** Các dòng của một yêu cầu giữ chỗ sau khi kiểm tra: ghế (có thể nhiều khu ngồi) và các khu đứng đã sắp theo zone_id. */
+    private record HoldPlan(List<UUID> seatIds, List<StandingLine> standing) {
+        boolean hasSeats() {
+            return !seatIds.isEmpty();
         }
-        var seats = request.getSeatIds();
-        boolean seated = seats != null && !seats.isEmpty();
-        if (seated ? request.getZoneId() != null || request.getQuantity() != null
-                || seats.size() > 20 || seats.stream().anyMatch(Objects::isNull)
-                : request.getZoneId() == null || request.getQuantity() == null
-                || request.getQuantity() < 1 || request.getQuantity() > 20) {
-            throw new DomainException(ErrorCode.VALIDATION_ERROR, "Gửi seat_ids hoặc zone_id và quantity hợp lệ");
+
+        List<UUID> standingZoneIds() {
+            return standing.stream().map(StandingLine::zoneId).toList();
+        }
+
+        static HoldPlan from(HoldRequest request) {
+            if (request == null) {
+                throw new DomainException(ErrorCode.VALIDATION_ERROR, "Thiếu yêu cầu giữ chỗ");
+            }
+            var seats = request.getSeatIds() == null ? List.<UUID>of() : request.getSeatIds();
+            var lines = request.getStanding() == null ? List.<vingo.api.model.HoldStandingLine>of() : request.getStanding();
+            boolean legacy = request.getZoneId() != null || request.getQuantity() != null;
+            if (seats.size() > 20 || seats.stream().anyMatch(Objects::isNull) || lines.size() > 10
+                    || lines.stream().anyMatch(line -> line == null || line.getZoneId() == null
+                            || line.getQuantity() == null || line.getQuantity() < 1 || line.getQuantity() > 20)) {
+                throw invalid();
+            }
+            List<StandingLine> standing = new java.util.ArrayList<>();
+            if (legacy) {
+                // Dạng cũ: một khu đứng, không dùng chung với seat_ids hoặc standing.
+                if (!seats.isEmpty() || !lines.isEmpty() || request.getZoneId() == null
+                        || request.getQuantity() == null || request.getQuantity() < 1 || request.getQuantity() > 20) {
+                    throw invalid();
+                }
+                standing.add(new StandingLine(request.getZoneId(), request.getQuantity()));
+            } else {
+                lines.forEach(line -> standing.add(new StandingLine(line.getZoneId(), line.getQuantity())));
+            }
+            if (seats.isEmpty() && standing.isEmpty()) {
+                throw invalid();
+            }
+            if (standing.stream().map(StandingLine::zoneId).distinct().count() != standing.size()) {
+                throw invalid();
+            }
+            standing.sort(java.util.Comparator.comparing(StandingLine::zoneId));
+            return new HoldPlan(List.copyOf(seats), List.copyOf(standing));
+        }
+
+        private static DomainException invalid() {
+            return new DomainException(ErrorCode.VALIDATION_ERROR,
+                    "Gửi seat_ids và/hoặc standing hợp lệ, hoặc zone_id và quantity (dạng cũ)");
         }
     }
-
     private static void requireAllSeats(List<HoldItem> items, int count) {
         if (items.size() != count) {
             throw new DomainException(ErrorCode.VALIDATION_ERROR, "Ghế không thuộc khu ngồi của suất diễn");
