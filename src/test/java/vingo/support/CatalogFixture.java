@@ -139,6 +139,29 @@ public class CatalogFixture {
         return new Showtime(showtimeId, event);
     }
 
+    /** Thêm khu đứng thứ hai (hạng vé GA) cho sự kiện của suất và tạo tồn kho của suất đó; dùng để test đơn nhiều khu đứng. */
+    public UUID addStandingZone(Showtime showtime, int capacity) {
+        var event = showtime.event();
+        UUID zone = jdbc.sql("""
+                        INSERT INTO zone (seat_map_id, code, name, kind, capacity)
+                        VALUES (:layout, 'GB', 'GB', 'STANDING', :capacity) RETURNING id
+                        """)
+                .param("layout", event.layoutId()).param("capacity", capacity).query(UUID.class).single();
+        jdbc.sql("""
+                        INSERT INTO event_zone (event_id, seat_map_id, zone_id, ticket_type_id)
+                        VALUES (:event, :layout, :zone, :ticketType)
+                        """)
+                .param("event", event.id()).param("layout", event.layoutId()).param("zone", zone)
+                .param("ticketType", event.gaPriceTierId()).update();
+        jdbc.sql("""
+                        INSERT INTO standing_inventory (showtime_id, seat_map_id, zone_id, zone_kind, capacity)
+                        VALUES (:showtime, :layout, :zone, 'STANDING'::zone_kind, :capacity)
+                        """)
+                .param("showtime", showtime.id()).param("layout", event.layoutId()).param("zone", zone)
+                .param("capacity", capacity).update();
+        return zone;
+    }
+
     public Showtime onSaleShowtime() {
         return showtime(event(), Window.onSale());
     }

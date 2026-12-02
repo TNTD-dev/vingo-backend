@@ -333,7 +333,7 @@ public class BookingRepository {
                         rs.getObject("expires_at", OffsetDateTime.class))).list();
     }
 
-    public void lockReplacementInventory(PendingOrder old, Collection<UUID> seatIds, UUID zoneId) {
+    public void lockReplacementInventory(PendingOrder old, Collection<UUID> seatIds, Collection<UUID> zoneIds) {
         jdbc.sql("""
                         SELECT seat_id FROM seat_inventory
                         WHERE showtime_id = :showtime AND (
@@ -344,12 +344,12 @@ public class BookingRepository {
                 .param("ids", new SqlArrayValue("uuid", seatIds.toArray())).query(UUID.class).list();
         jdbc.sql("""
                         SELECT zone_id FROM standing_inventory
-                        WHERE showtime_id = :showtime AND (zone_id = :zone OR zone_id IN (
+                        WHERE showtime_id = :showtime AND (zone_id = ANY(:zones) OR zone_id IN (
                             SELECT zone_id FROM order_standing WHERE order_id = :order
                         )) ORDER BY zone_id FOR UPDATE
                         """)
                 .param("showtime", old.showtimeId()).param("order", old.id())
-                .param("zone", zoneId, Types.OTHER).query(UUID.class).list();
+                .param("zones", new SqlArrayValue("uuid", zoneIds.toArray())).query(UUID.class).list();
     }
 
     public List<HoldItem> seatItems(UUID showtimeId, Collection<UUID> seatIds, OffsetDateTime now) {
@@ -424,27 +424,27 @@ public class BookingRepository {
                 .param("key", "hold-cooldown:" + userId + ":" + showtimeId).query(Integer.class).single();
     }
 
-    public Optional<OffsetDateTime> lastReleaseOfOverheldSeats(UUID userId, UUID showtimeId, List<UUID> seatIds,
-                                                               OffsetDateTime since, int maxReleases) {
+    /**
+     * Lần nhả gần nhất của user trên suất khi đã có từ {@code maxReleases} đơn EXPIRED hoặc CANCELLED trong cửa sổ
+     * {@code since}; rỗng nếu chưa đủ số lần. Đơn hết hạn tính từ expires_at, đơn huỷ tính từ updated_at.
+     */
+    public Optional<OffsetDateTime> lastReleaseInShowtime(UUID userId, UUID showtimeId, OffsetDateTime since,
+                                                          int maxReleases) {
         var rows = jdbc.sql("""
-                        SELECT max(last_release) FROM (
-                            SELECT os.seat_id,
-                                   max(CASE WHEN o.status = 'EXPIRED' THEN o.expires_at ELSE o.updated_at END) AS last_release
+                        SELECT max(release_at) FROM (
+                            SELECT CASE WHEN o.status = 'EXPIRED' THEN o.expires_at ELSE o.updated_at END AS release_at
                             FROM ticket_order o
-                            JOIN order_seat os ON os.order_id = o.id
                             WHERE o.user_id = :user AND o.showtime_id = :showtime
-                              AND os.seat_id = ANY(:ids) AND o.status IN ('EXPIRED', 'CANCELLED')
-                              AND CASE WHEN o.status = 'EXPIRED' THEN o.expires_at ELSE o.updated_at END >= :since
-                            GROUP BY os.seat_id HAVING count(*) >= :max
-                        ) overheld
+                              AND o.status IN ('EXPIRED', 'CANCELLED')
+                        ) released
+                        WHERE release_at >= :since
+                        HAVING count(*) >= :max
                         """)
                 .param("user", userId).param("showtime", showtimeId)
-                .param("ids", new SqlArrayValue("uuid", seatIds.toArray()))
                 .param("since", since).param("max", maxReleases)
                 .query(OffsetDateTime.class).list();
         return rows.stream().filter(java.util.Objects::nonNull).findFirst();
     }
-
     public Optional<UUID> insertOrder(String code, UUID userId, UUID showtimeId, long total,
                                       OffsetDateTime expiresAt, OffsetDateTime now) {
         return jdbc.sql("""

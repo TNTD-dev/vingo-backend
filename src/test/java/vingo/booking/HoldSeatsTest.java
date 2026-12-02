@@ -289,13 +289,6 @@ class HoldSeatsTest extends BookingTestSupport {
     }
 
     @Test
-    void holdSeats_returns400_whenStandingListSentBeforeMultiZoneIsSupported() {
-        // Contract đã mô tả standing nhưng chưa làm logic: phải từ chối rõ ràng, không bỏ qua âm thầm.
-        assertValidation("{\"standing\":[{\"zone_id\":\"%s\",\"quantity\":1}]}"
-                .formatted(showtime.event().standingZoneId()));
-    }
-
-    @Test
     void holdSeats_returns400_whenBodyEmpty() { assertValidation("{}"); }
 
     @Test

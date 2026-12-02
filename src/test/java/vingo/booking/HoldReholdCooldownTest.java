@@ -96,15 +96,48 @@ class HoldReholdCooldownTest extends BookingTestSupport {
     }
 
     @Test
-    void holdSeats_doesNotBlockAnotherSeatOrAnotherBuyer_whileSeatIsInCooldown() {
+    void holdSeats_blocksAnySeatAndStandingOfTheShowtime_butNotAnotherBuyerOrAnotherShowtime() {
         var showtime = catalog.onSaleShowtime();
         UUID buyer = catalog.buyer();
         UUID seat = showtime.event().seat(1);
         holdAndLetExpireThreeTimes(buyer, showtime, seat);
-        problem(hold(buyerToken(buyer), showtime.id(), seats(seat)), 429, "RATE_LIMITED");
 
+        // Cooldown tính theo suất: ghế khác và khu đứng của cùng suất cũng bị chặn.
+        problem(hold(buyerToken(buyer), showtime.id(), seats(seat)), 429, "RATE_LIMITED");
+        problem(hold(buyerToken(buyer), showtime.id(), seats(showtime.event().seat(2))), 429, "RATE_LIMITED");
+        problem(hold(buyerToken(buyer), showtime.id(), standing(showtime.event().standingZoneId(), 1)),
+                429, "RATE_LIMITED");
+
+        // Người khác và suất khác của cùng sự kiện không bị ảnh hưởng.
         UUID other = catalog.buyer();
         holdOk(buyerToken(other), showtime.id(), seats(seat));
+        var anotherShowtime = catalog.showtime(showtime.event(), vingo.support.CatalogFixture.Window.onSale());
+        holdOk(buyerToken(buyer), anotherShowtime.id(), seats(seat));
+    }
+
+    @Test
+    void holdSeats_countsReleasesOfDifferentSeatsTowardsTheShowtimeCooldown() {
+        var showtime = catalog.onSaleShowtime();
+        UUID buyer = catalog.buyer();
+        for (int number = 1; number <= 3; number++) {
+            holdOk(buyerToken(buyer), showtime.id(), seats(showtime.event().seat(number)));
+            clock.advance(Duration.ofMinutes(11));
+        }
+
+        problem(hold(buyerToken(buyer), showtime.id(), seats(showtime.event().seat(4))), 429, "RATE_LIMITED");
+        assertThat(orderCount(buyer)).isEqualTo(3);
+    }
+
+    @Test
+    void holdSeats_doesNotCountReleasesOlderThanTheWindow() {
+        var showtime = catalog.onSaleShowtime();
+        UUID buyer = catalog.buyer();
+        UUID seat = showtime.event().seat(1);
+        holdAndLetExpireThreeTimes(buyer, showtime, seat);
+
+        // Quá cửa sổ 1 giờ kể từ lần nhả gần nhất: các lần nhả cũ không còn được tính.
+        clock.advance(Duration.ofHours(1).plusMinutes(1));
+
         holdOk(buyerToken(buyer), showtime.id(), seats(showtime.event().seat(2)));
     }
 
