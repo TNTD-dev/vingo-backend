@@ -99,6 +99,27 @@ class ChatProxyTest extends IntegrationTest {
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).isEqualTo(SSE);
         assertThat(JSON.readTree(requestBody.get()).has("upload_ids")).isFalse();
+        assertThat(JSON.readTree(requestBody.get()).has("event_draft")).isFalse();
+        assertThat(JSON.readTree(requestBody.get()).has("venue_draft")).isFalse();
+    }
+    @Test void messages_forwardsFormDraft_toAgent() throws Exception {
+        mode.set("sse");
+        String token = tokenFor(Role.ADMIN);
+        String draft = "{\"category\":\"FOOTBALL\",\"title\":\"Việt Nam vs Thái Lan\",\"home_team\":\"Việt Nam\","
+                + "\"away_team\":\"Thái Lan\",\"league\":null,\"max_tickets_per_order\":6,"
+                + "\"seat_layout_id\":\"01a23078-48f7-7588-98cb-25bc4efd08c8\"}";
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/chat/conversations/" + UUID.randomUUID() + "/messages"))
+                .header("Authorization", "Bearer " + token).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"command_id\":\"" + UUID.randomUUID()
+                        + "\",\"text\":\"Tạo sự kiện\",\"event_draft\":" + draft + "}")).build();
+        var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(200);
+        var forwarded = JSON.readTree(requestBody.get());
+        assertThat(forwarded.get("event_draft").get("title").asString()).isEqualTo("Việt Nam vs Thái Lan");
+        assertThat(forwarded.get("event_draft").get("max_tickets_per_order").asInt()).isEqualTo(6);
+        assertThat(forwarded.get("event_draft").get("seat_layout_id").asString()).isEqualTo("01a23078-48f7-7588-98cb-25bc4efd08c8");
+        assertThat(forwarded.has("showtime_draft")).isFalse();
+        assertThat(forwarded.has("pricing_draft")).isFalse();
     }
     @Test void messages_forwardsFirstFrameBeforeAgentFinishes() throws Exception {
         mode.set("sse-slow");
