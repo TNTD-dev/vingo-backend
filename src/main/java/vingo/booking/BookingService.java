@@ -537,6 +537,11 @@ public class BookingService {
         if (request == null) {
             throw new DomainException(ErrorCode.VALIDATION_ERROR, "Thiếu yêu cầu giữ chỗ");
         }
+        // Contract đã có standing (nhiều khu đứng, trộn với ghế ngồi) nhưng logic giữ chỗ chưa làm: từ chối rõ ràng
+        // để không âm thầm bỏ qua dòng khu đứng và tạo đơn thiếu vé. Gỡ khi createHold xử lý nhiều dòng.
+        if (request.getStanding() != null && !request.getStanding().isEmpty()) {
+            throw new DomainException(ErrorCode.VALIDATION_ERROR, "Chưa hỗ trợ giữ nhiều khu trong một đơn");
+        }
         var seats = request.getSeatIds();
         boolean seated = seats != null && !seats.isEmpty();
         if (seated ? request.getZoneId() != null || request.getQuantity() != null
