@@ -55,6 +55,9 @@ public class ChatController implements ChatApi {
         if (body.getUploadIds() != null && body.getUploadIds().isEmpty()) {
             body.setUploadIds(null);
         }
+        if (body.getSelectionLines() != null && body.getSelectionLines().isEmpty()) {
+            body.setSelectionLines(null);
+        }
         // Form chưa gửi phải vắng hẳn: agent coi mọi draft khác null là admin đã gửi form.
         if (body.getVenueDraft() != null && body.getVenueDraft().isEmpty()) body.setVenueDraft(null);
         if (body.getEventDraft() != null && body.getEventDraft().isEmpty()) body.setEventDraft(null);

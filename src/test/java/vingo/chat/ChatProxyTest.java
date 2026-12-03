@@ -99,8 +99,31 @@ class ChatProxyTest extends IntegrationTest {
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).isEqualTo(SSE);
         assertThat(JSON.readTree(requestBody.get()).has("upload_ids")).isFalse();
+        assertThat(JSON.readTree(requestBody.get()).has("selection_lines")).isFalse();
         assertThat(JSON.readTree(requestBody.get()).has("event_draft")).isFalse();
         assertThat(JSON.readTree(requestBody.get()).has("venue_draft")).isFalse();
+    }
+    @Test void messages_forwardsSeatsAndStandingTicketsAcrossZones() {
+        mode.set("sse");
+        String lines = """
+                [{"zone_id":"%s","seat_ids":["%s","%s"]},{"zone_id":"%s","quantity":2}]
+                """.formatted(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
+        postSelectionLines(lines).expectStatus().isOk();
+        assertThat(JSON.readTree(requestBody.get()).get("selection_lines")).isEqualTo(JSON.readTree(lines));
+    }
+    @Test void messages_rejectsEmptySelectionLines() {
+        requestBody.set(null);
+        postSelectionLines("[]").expectStatus().isBadRequest();
+        assertThat(requestBody.get()).isNull();
+    }
+    private org.springframework.test.web.servlet.client.RestTestClient.ResponseSpec postSelectionLines(String lines) {
+        return client.post().uri("/api/v1/chat/conversations/{id}/messages", UUID.randomUUID())
+                .header("Authorization", "Bearer " + tokenFor(Role.BUYER))
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .body("""
+                        {"command_id":"%s","text":"Chọn vé","selection_lines":%s}
+                        """.formatted(UUID.randomUUID(), lines))
+                .exchange();
     }
     @Test void messages_forwardsFormDraft_toAgent() throws Exception {
         mode.set("sse");

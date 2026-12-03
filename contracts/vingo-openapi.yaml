@@ -88,6 +88,7 @@ paths:
       tags: [Chat]
       description: |
         Gửi tin nhắn (tối đa 4000 ký tự), lựa chọn Ref và visible_action đang hiện; command_id nhận diện lượt gửi trùng.
+        Người mua có thể gửi selection_lines để chọn ghế và vé đứng ở nhiều khu trên sơ đồ trong cùng tin nhắn.
         BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
         Stream nguyên sự kiện turn.started, progress, text.delta, text.reset, block, notice, turn.completed hoặc turn.failed; mỗi sự kiện có turn_id và seq. Lấy turn khi mất kết nối.
       parameters:
@@ -3235,6 +3236,31 @@ components:
               minItems: 1
               uniqueItems: true
               items: { type: string, format: uuid }
+        selection_lines:
+          type: [array, 'null']
+          minItems: 1
+          maxItems: 10
+          description: |
+            Người mua chọn vé trên sơ đồ trong chat. Mỗi dòng tương ứng một khu và có đúng một trong hai trường
+            seat_ids (ghế ngồi) hoặc quantity (số vé đứng). Không dùng chung với selection.
+            zone_id không được trùng giữa các dòng. Agent kiểm tổng số vé theo max_tickets_per_order.
+          example:
+            - zone_id: '019aaa00-0000-7000-8000-000000000001'
+              seat_ids: ['019aaa00-0000-7000-8000-000000000003']
+            - zone_id: '019aaa00-0000-7000-8000-000000000002'
+              quantity: 2
+          items:
+            type: object
+            required: [zone_id]
+            properties:
+              zone_id: { type: string, format: uuid }
+              seat_ids:
+                type: [array, 'null']
+                minItems: 1
+                maxItems: 20
+                uniqueItems: true
+                items: { type: string, format: uuid }
+              quantity: { type: integer, minimum: 1, maximum: 20 }
         upload_ids:
           type: array
           maxItems: 4
