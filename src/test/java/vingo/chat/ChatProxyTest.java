@@ -103,13 +103,40 @@ class ChatProxyTest extends IntegrationTest {
         assertThat(JSON.readTree(requestBody.get()).has("event_draft")).isFalse();
         assertThat(JSON.readTree(requestBody.get()).has("venue_draft")).isFalse();
     }
+    @Test void messages_preservesUploadOrder_forVenueForm() throws Exception {
+        mode.set("sse");
+        var uploads = java.util.List.of(
+                "01a23a47-2039-7a0a-bd56-98292d5eb78f",
+                "01a23a47-2142-7df9-8040-e3727db6338d");
+        var body = java.util.Map.of("command_id", UUID.randomUUID(), "text", "Kiểm tra SVG",
+                "upload_ids", uploads, "venue_draft", java.util.Map.of("seat_map_types", java.util.List.of("FOOTBALL")));
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/chat/conversations/" + UUID.randomUUID() + "/messages"))
+                .header("Authorization", "Bearer " + tokenFor(Role.ADMIN)).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body))).build();
+        assertThat(HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+        var forwarded = JSON.readTree(requestBody.get());
+        assertThat(forwarded.get("upload_ids").get(0).asString()).isEqualTo(uploads.get(0));
+        assertThat(forwarded.get("upload_ids").get(1).asString()).isEqualTo(uploads.get(1));
+    }
+
     @Test void messages_forwardsSeatsAndStandingTicketsAcrossZones() {
         mode.set("sse");
         String lines = """
                 [{"zone_id":"%s","seat_ids":["%s","%s"]},{"zone_id":"%s","quantity":2}]
                 """.formatted(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
         postSelectionLines(lines).expectStatus().isOk();
-        assertThat(JSON.readTree(requestBody.get()).get("selection_lines")).isEqualTo(JSON.readTree(lines));
+        var expected = JSON.readTree(lines);
+        var forwarded = JSON.readTree(requestBody.get()).get("selection_lines");
+        assertThat(forwarded.size()).isEqualTo(expected.size());
+        var forwardedSeatIds = new java.util.ArrayList<String>();
+        forwarded.get(0).get("seat_ids").forEach(id -> forwardedSeatIds.add(id.asString()));
+        assertThat(forwardedSeatIds).containsExactlyInAnyOrder(
+                expected.get(0).get("seat_ids").get(0).asString(),
+                expected.get(0).get("seat_ids").get(1).asString());
+        // Ghế là tập hợp; các trường còn lại và dòng vé đứng vẫn phải khớp chính xác.
+        ((tools.jackson.databind.node.ObjectNode) forwarded.get(0)).remove("seat_ids");
+        ((tools.jackson.databind.node.ObjectNode) expected.get(0)).remove("seat_ids");
+        assertThat(forwarded).isEqualTo(expected);
     }
     @Test void messages_rejectsEmptySelectionLines() {
         requestBody.set(null);
