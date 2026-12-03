@@ -125,7 +125,18 @@ class ChatProxyTest extends IntegrationTest {
                 [{"zone_id":"%s","seat_ids":["%s","%s"]},{"zone_id":"%s","quantity":2}]
                 """.formatted(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
         postSelectionLines(lines).expectStatus().isOk();
-        assertThat(JSON.readTree(requestBody.get()).get("selection_lines")).isEqualTo(JSON.readTree(lines));
+        var expected = JSON.readTree(lines);
+        var forwarded = JSON.readTree(requestBody.get()).get("selection_lines");
+        assertThat(forwarded.size()).isEqualTo(expected.size());
+        var forwardedSeatIds = new java.util.ArrayList<String>();
+        forwarded.get(0).get("seat_ids").forEach(id -> forwardedSeatIds.add(id.asString()));
+        assertThat(forwardedSeatIds).containsExactlyInAnyOrder(
+                expected.get(0).get("seat_ids").get(0).asString(),
+                expected.get(0).get("seat_ids").get(1).asString());
+        // Ghế là tập hợp; các trường còn lại và dòng vé đứng vẫn phải khớp chính xác.
+        ((tools.jackson.databind.node.ObjectNode) forwarded.get(0)).remove("seat_ids");
+        ((tools.jackson.databind.node.ObjectNode) expected.get(0)).remove("seat_ids");
+        assertThat(forwarded).isEqualTo(expected);
     }
     @Test void messages_rejectsEmptySelectionLines() {
         requestBody.set(null);
