@@ -102,6 +102,22 @@ class ChatProxyTest extends IntegrationTest {
         assertThat(JSON.readTree(requestBody.get()).has("event_draft")).isFalse();
         assertThat(JSON.readTree(requestBody.get()).has("venue_draft")).isFalse();
     }
+    @Test void messages_preservesUploadOrder_forVenueForm() throws Exception {
+        mode.set("sse");
+        var uploads = java.util.List.of(
+                "01a23a47-2039-7a0a-bd56-98292d5eb78f",
+                "01a23a47-2142-7df9-8040-e3727db6338d");
+        var body = java.util.Map.of("command_id", UUID.randomUUID(), "text", "Kiểm tra SVG",
+                "upload_ids", uploads, "venue_draft", java.util.Map.of("seat_map_types", java.util.List.of("FOOTBALL")));
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/chat/conversations/" + UUID.randomUUID() + "/messages"))
+                .header("Authorization", "Bearer " + tokenFor(Role.ADMIN)).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body))).build();
+        assertThat(HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+        var forwarded = JSON.readTree(requestBody.get());
+        assertThat(forwarded.get("upload_ids").get(0).asString()).isEqualTo(uploads.get(0));
+        assertThat(forwarded.get("upload_ids").get(1).asString()).isEqualTo(uploads.get(1));
+    }
+
     @Test void messages_forwardsFormDraft_toAgent() throws Exception {
         mode.set("sse");
         String token = tokenFor(Role.ADMIN);
