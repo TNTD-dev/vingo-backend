@@ -15,6 +15,7 @@ Tra cứu 107 operation trong OpenAPI 3.1.0, contract version `1.0.0`. Các path
 | --- | --- | --- |
 | [createChatConversation](#createchatconversation) | HTTP `200`. | Backend chuyển tiếp status `201` của Agent. |
 | [uploadChatFile](#uploadchatfile) | Khai báo định dạng ảnh. | Backend chấp nhận SVG, PNG, JPEG, WebP ở bước kiểm tra MIME. Agent hiện chỉ nhận SVG, các định dạng còn lại bị từ chối. |
+| [loginWithGoogle](#loginwithgoogle) | Khai báo `POST /auth/google` trả `200 LoginResult`. | Controller hiện dùng default implementation của interface sinh từ contract, trả `501`. Đăng nhập Google thực tế dùng browser redirect `GET /auth/google`. |
 | [reconcileOrder](#reconcileorder) | Khai báo thao tác reconcile theo đơn. | Controller hiện dùng default implementation của interface sinh từ contract, trả `501`. Worker reconcile chạy theo cơ chế riêng. |
 
 ## Runtime Endpoints
@@ -135,6 +136,7 @@ Trả dữ liệu đã lọc từ agent, không lưu token phiên.
 `POST /chat/conversations/{id}/messages` · **Authenticated**
 
 Gửi tin nhắn (tối đa 4000 ký tự), lựa chọn Ref và visible_action đang hiện; command_id nhận diện lượt gửi trùng.
+Người mua có thể gửi `selection_lines` để chọn ghế và vé đứng ở nhiều khu trên sơ đồ trong cùng tin nhắn.
 BUYER hoặc ADMIN đã đăng nhập. Proxy sang agent; agent kiểm quyền sở hữu hội thoại và tài nguyên.
 Stream nguyên sự kiện turn.started, progress, text.delta, text.reset, block, notice, turn.completed hoặc turn.failed; mỗi sự kiện có turn_id và seq. Lấy turn khi mất kết nối.
 

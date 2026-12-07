@@ -1,4 +1,4 @@
--- Dữ liệu mẫu cho máy dev (schema v2 - 31 bảng), đủ để gọi thử mọi API (search, booking, auth sessions/logout).
+-- Dữ liệu mẫu cho máy dev (schema v2), đủ để gọi thử mọi API (search, booking, auth sessions/logout).
 -- Chạy qua scripts/seed-local.sh (nạp SQL rồi xoá cache Redis). Chỉ dùng cho DB local.
 --
 -- CẢNH BÁO: script XOÁ SẠCH dữ liệu catalog, booking, payment, ticketing rồi nạp lại từ đầu.
