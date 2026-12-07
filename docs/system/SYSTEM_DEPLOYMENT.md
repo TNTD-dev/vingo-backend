@@ -56,7 +56,7 @@ docker compose run --rm -T --no-deps agent alembic upgrade head </dev/null
 docker compose up -d --wait agent web caddy
 ```
 
-API chạy Flyway trước khi worker cần schema. Agent chạy Alembic trước khi nhận chat. Revision đầu cần role migrate có quyền `CREATE` trên database. Thu hồi quyền tạm sau lần chạy đầu. Với DB có dữ liệu, xem điều kiện migration trong .
+API chạy Flyway trước khi worker cần schema. Agent chạy Alembic trước khi nhận chat. Revision đầu cần role migrate có quyền `CREATE` trên database. Thu hồi quyền tạm sau lần chạy đầu. Với DB có dữ liệu, xem điều kiện migration trong [Migration Decision Matrix](../appendix/DATA_CONSISTENCY.md#migration-decision-matrix).
 
 ### Existing Environment
 

@@ -30,7 +30,8 @@ Luồng SSE nguyên bản từ agent.
 | `command_id` | `string (uuid)` | Có | — | — |
 | `text` | `string` | Có | Min length `1`<br>Max length `4000`<br>Pattern `"^[^\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]*$"` | — |
 | `selection` | `object` | Không | — | — |
-| `upload_ids` | `array` · `string (uuid)` | Không | Max items `4`<br>Unique items `true` | Mã SVG đã tải trong phiên Admin hiện tại. |
+| `selection_lines` | `array` · `object` hoặc `null` | Không | Min items `1`<br>Max items `10` | Chọn vé nhiều khu trên sơ đồ chat; không dùng chung với `selection`. |
+| `upload_ids` | `array` · `string (uuid)` | Không | Max items `4`<br>Unique items `true` | Mã SVG đã tải trong phiên Admin hiện tại (Backend giữ nguyên thứ tự mảng JSON). |
 | `venue_draft` | `object` | Không | Additional properties `true` | Chỉ Admin. Form tạo sân mới đã điền; backend chuyển nguyên cho agent, agent kiểm tra schema. |
 | `event_draft` | `object` | Không | Additional properties `true` | Chỉ Admin. Form thông tin sự kiện đã điền; backend chuyển nguyên cho agent, agent kiểm tra schema. |
 | `showtime_draft` | `object` | Không | Additional properties `true` | Chỉ Admin. Form suất diễn đã điền; backend chuyển nguyên cho agent, agent kiểm tra schema. |
@@ -43,6 +44,14 @@ Luồng SSE nguyên bản từ agent.
 | --- | --- | --- | --- | --- |
 | `type` | `string` | Có | Giá trị `["EVENT", "SHOWTIME", "ZONE", "SEATS", "ORDER", "TICKET"]` | — |
 | `ids` | `array` · `string (uuid)` | Có | Min items `1`<br>Unique items `true` | — |
+
+**`selection_lines`[]** · `object`
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `zone_id` | `string (uuid)` | Có | — | UUID khu vực (không trùng giữa các dòng). |
+| `seat_ids` | `array` · `string (uuid)` hoặc `null` | Không | Min items `1`<br>Max items `20`<br>Unique items `true` | Danh sách ghế ngồi (chỉ dùng một trong `seat_ids` hoặc `quantity`). |
+| `quantity` | `integer` | Không | Min `1`<br>Max `20` | Số lượng vé đứng (chỉ dùng một trong `seat_ids` hoặc `quantity`). |
 
 **`visible_action`** · `object`
 
@@ -1049,7 +1058,7 @@ Một sự kiện SSE (dòng event + data JSON)
 | `id` | `string (uuid)` | Không | — | — |
 | `actor_name` | `string` | Không | — | — |
 | `actor_id` | `string (uuid)` | Không | — | — |
-| `action` | `string` | Không | Giá trị `["VOID_TICKET", "REISSUE_QR", "RESEND_TICKET", "RESOLVE_REVIEW", "BLOCK_SEATS", "UNBLOCK_SEATS", "CANCEL_EVENT", "CANCEL_SHOWTIME", "UPDATE_ACCOUNT", "ADMIN_ACTIVITY"]` | — |
+| `action` | `string` | Không | Giá trị `["VOID_TICKET", "REISSUE_QR", "RESEND_TICKET", "RESOLVE_REVIEW", "BLOCK_SEATS", "UNBLOCK_SEATS", "CANCEL_EVENT", "CANCEL_SHOWTIME", "UPDATE_EVENT_VISIBILITY", "UPDATE_ACCOUNT", "ADMIN_ACTIVITY"]` | — |
 | `entity` | `string` | Không | — | — |
 | `entity_id` | `string (uuid)` | Không | — | — |
 | `reason` | `string` | Không | — | — |

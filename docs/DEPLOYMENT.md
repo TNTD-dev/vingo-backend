@@ -16,7 +16,7 @@ Java 25 để build, PostgreSQL 18 có `uuidv7()`, Redis 7 và một Docker host
 | `AUTH_FRONTEND_RETURN_URL`, `AUTH_SECURE_COOKIES`, `AUTH_SESSION_TTL`, `AUTH_STREAM_MAX` | Frontend callback và origin, chính sách cookie và thời hạn. Local dùng HTTP, staging/production dùng HTTPS và cookie Secure. |
 | `GOOGLE_LOGIN_ENABLED`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | Bật Google OAuth2 và khai báo callback API đúng host. |
 | `VNPAY_TMN_CODE`, `VNPAY_HASH_SECRET`, `VNPAY_PAY_URL`, `VNPAY_API_URL`, `VNPAY_RETURN_URL`, `VNPAY_FRONTEND_RETURN_URL` | Cùng môi trường VNPay. IPN gọi `/api/v1/payments/vnpay/ipn`, callback trình duyệt qua `/api/v1/payments/vnpay/return` rồi về Web. |
-| `MAIL_API_KEY`, `MAIL_FROM`, `MAIL_BASE_URL`, `WEB_BASE_URL` | Gửi email và tạo liên kết vé. |
+| `MAIL_API_KEY`, `MAIL_FROM`, `MAIL_BASE_URL`, `MAIL_PAYLOAD_KEY`, `WEB_BASE_URL` | Gửi email, tạo liên kết vé và giải mã payload outbox cũ (khi dùng `MAIL_PAYLOAD_KEY`). |
 | `GEOAPIFY_API_KEY` | Backend geocoding cho tìm và đọc địa chỉ theo tọa độ sân. Dùng key phía server. |
 | `AGENT_URL`, `AGENT_TOKEN_SECRET` | Agent nội bộ và secret HS256 chung với Agent. Secret phải dài ít nhất 32 byte UTF-8. Cả hai tiến trình dùng nguyên giá trị cấu hình. |
 | `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_TRACES_SAMPLE_RATE` | Sentry khi bật. |
