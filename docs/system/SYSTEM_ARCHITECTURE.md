@@ -158,11 +158,12 @@ sequenceDiagram
     B->>A: Confirm stored proposal
     A->>B: Hold with execution idempotency key
     B-->>A: Order and expiry
-    A-->>B: SSE with action result blocks\n    B-->>W: Relay action result
+    A-->>B: SSE with action result blocks
+    B-->>W: Relay action result
     Note over W,B: Payment then uses VNPay and business SSE
 ```
 
-Buyer cũng có thể chọn chỗ và thanh toán trực tiếp trên Web. Cả hai luồng dùng transaction và policy inventory của Backend. Admin Copilot dùng cùng chat gateway với tool set theo `ADMIN`, trong khi màn admin gọi trực tiếp API quản trị. Chi tiết settlement và khóa dữ liệu nằm ở .
+Buyer cũng có thể chọn chỗ và thanh toán trực tiếp trên Web. Cả hai luồng dùng transaction và policy inventory của Backend. Admin Copilot dùng cùng chat gateway với tool set theo `ADMIN`, trong khi màn admin gọi trực tiếp API quản trị. Chi tiết settlement và khóa dữ liệu nằm ở [Data Consistency](../appendix/DATA_CONSISTENCY.md).
 
 ## Data Ownership
 
@@ -186,7 +187,7 @@ Flyway và Alembic quản lý hai miền bảng. Trên Compose dùng chung máy 
 | Failure | What stays available and how to recover |
 | --- | --- |
 | Agent, provider hoặc Agent DB lỗi | Booking trực tiếp và Admin REST dùng Backend. Chat có HTTP `503`, `turn.failed` hoặc lỗi stream tùy thời điểm; xem hai nguồn log và đọc history trước khi gửi lại action. |
-| Redis lỗi | Một số read path đọc PostgreSQL; rate limiter Redis có hành vi fail-open theo luồng. Kiểm latency DB và request rate riêng, vì health đã tắt Redis indicator. |
+| Redis lỗi | Một số read path đọc PostgreSQL; rate limiter Redis có hành vi fail-open cho các endpoint nghiệp vụ, riêng `GET /api/v1/auth/google` fail-closed với `503 SERVICE_UNAVAILABLE`. Kiểm latency DB và request rate riêng, vì health đã tắt Redis indicator. |
 | Worker dừng | API có thể trả REST. Expiry batch, đối soát tự động và gửi outbox bị chậm. Theo dõi trạng thái đơn và thông báo khi worker phục hồi. |
 | VNPay IPN mất hoặc tới muộn | Return/worker có thể dùng QueryDR. Đơn hết hạn, sai tiền hoặc mất inventory có thể đi `NEEDS_REVIEW`. Buyer lấy trạng thái qua Backend. |
 | SSE gián đoạn | Web reconnect business stream và refetch. Chat stream lưu kết quả cuối khi turn kết thúc, chưa có replay theo từng frame. |
@@ -201,7 +202,7 @@ Flyway và Alembic quản lý hai miền bảng. Trên Compose dùng chung máy 
 
 ### Contract Compatibility
 
-OpenAPI nguồn ở Backend. Web sinh REST hooks từ snapshot commit trong repo và dùng transport riêng cho streaming chat. `CONTRACT_VERSION` hiện là `local`. Snapshot Web thiếu bốn draft field `venue_draft`, `event_draft`, `showtime_draft` và `pricing_draft` so với Backend hiện tại; Web tự dựng các field đó trong chat transport. Kiểm tra type và snapshot diff không thay phép thử trên body gửi thật.
+OpenAPI nguồn ở Backend. Web sinh REST hooks từ snapshot commit trong repo và dùng transport riêng cho streaming chat. `CONTRACT_VERSION` hiện là `local`. Snapshot Web đồng bộ từ OpenAPI Backend (bao gồm `selection_lines` và bốn draft field `venue_draft`, `event_draft`, `showtime_draft`, `pricing_draft`), trong khi chat runtime của Web vẫn dùng transport và kiểu dữ liệu tự viết cho streaming. Kiểm tra type và snapshot diff không thay phép thử trên body gửi thật.
 
 Agent dùng `scripts/sync_contract.py` để đối chiếu operation ID, method/path và mapping liên quan từ OpenAPI trong phạm vi script. CI Agent lấy contract từ `develop` Backend. Protocol `/internal/v1`, frame SSE và block payload phải được thử bằng tích hợp Backend–Agent–Web. [End-to-end Verification](SYSTEM_DEPLOYMENT.md#end-to-end-verification)
 

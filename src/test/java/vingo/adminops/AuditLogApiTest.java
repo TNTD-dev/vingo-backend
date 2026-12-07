@@ -102,6 +102,35 @@ class AuditLogApiTest extends AdminOpsTestSupport {
     }
 
     @Test
+    void listAuditLogs_deserializesUpdateEventVisibilityAction() {
+        UUID eventId = showtime.event().id();
+        jdbc.sql("""
+                        INSERT INTO audit_log (actor_id, action, entity, entity_id, reason, via_agent, at, before, after)
+                        VALUES (:actor, 'UPDATE_EVENT_VISIBILITY', 'event', :id, :reason, false, :now,
+                                '{"visible": false}'::jsonb, '{"visible": true}'::jsonb)
+                        """)
+                .param("actor", admin)
+                .param("id", eventId)
+                .param("reason", REASON)
+                .param("now", catalog.now())
+                .update();
+
+        String json = body(get(adminToken,
+                "/api/v1/admin/audit-logs?entity=event&entity_id={id}&action=UPDATE_EVENT_VISIBILITY",
+                eventId), 200);
+
+        var data = rows(json);
+        assertThat(data).hasSize(1);
+        assertThat(data.getFirst())
+                .containsEntry("action", "UPDATE_EVENT_VISIBILITY")
+                .containsEntry("entity", "event")
+                .containsEntry("entity_id", eventId.toString())
+                .containsEntry("before", Map.of("visible", false))
+                .containsEntry("after", Map.of("visible", true));
+        assertLastPage(json);
+    }
+
+    @Test
     void listAuditLogs_returnsEmptyLastPageForUnknownEntityId() {
         String json = body(get(adminToken,
                 "/api/v1/admin/audit-logs?entity=ticket&entity_id={id}", UUID.randomUUID()), 200);
